@@ -265,18 +265,11 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
     const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline(params);
     {
         const auto& r = liverpool->regs;
-        const u32* a = std::bit_cast<const u32*>(arg_address + offset);
         if (!pipeline) {
             LOG_INFO(Render_Vulkan,
                      "DIAG skip nopipe-ind stages={:#x} prim={} gs_onchip={} strmout={:#x}",
                      u32(r.stage_enable.raw), u32(r.primitive_type), u32(r.vgt_gs_mode.onchip),
                      u32(r.vgt_strmout_config.raw));
-        } else if (a[0] == 0 || a[1] == 0) {
-            LOG_INFO(Render_Vulkan,
-                     "DIAG ind zero addr={:#x} n={} idx={} inst={} indexed={} count_addr={:#x} "
-                     "gpu={}",
-                     arg_address + offset, max_count, a[0], a[1], is_indexed, count_address,
-                     buffer_cache.IsRegionGpuModified(arg_address + offset, stride * max_count));
         }
     }
     if (!pipeline) {

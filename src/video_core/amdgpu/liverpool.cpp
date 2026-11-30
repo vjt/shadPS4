@@ -452,7 +452,11 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                 break;
             }
             case PM4ItOpcode::SetPredication: {
-                LOG_WARNING(Render, "Unimplemented IT_SET_PREDICATION");
+                static u32 diag_pred = 0;
+                if (diag_pred++ % 1000 < 3) {
+                    LOG_INFO(Render_Vulkan, "DIAG predication n={} w1={:#x} w2={:#x}", diag_pred,
+                             header[1].raw, header[2].raw);
+                }
                 break;
             }
             case PM4ItOpcode::IndexType: {
@@ -951,6 +955,30 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                     LOG_WARNING(Render, "IT_COND_EXEC used a reserved command");
                 }
                 const auto skip = *cond_exec->Address() == false;
+                {
+                    static u32 n = 0, skipped = 0, mismatch = 0, words = 0, total = 0;
+                    const u32 val = *std::bit_cast<const u32*>(cond_exec->Address());
+                    ++n;
+                    ++total;
+                    if (skip) {
+                        ++skipped;
+                        words += cond_exec->exec_count.Value();
+                    }
+                    const bool mm = skip != (val == 0);
+                    mismatch += mm;
+                    if (total <= 40 || (mm && mismatch % 200 == 1)) {
+                        LOG_INFO(Render_Vulkan,
+                                 "DIAG condexec one addr={:#x} val={:#x} count={} skip={}",
+                                 u64(std::bit_cast<uintptr_t>(cond_exec->Address())), val,
+                                 u32(cond_exec->exec_count.Value()), skip);
+                    }
+                    if (n == 1000) {
+                        LOG_INFO(Render_Vulkan,
+                                 "DIAG condexec n={} skipped={} mismatch={} words={}", n, skipped,
+                                 mismatch, words);
+                        n = skipped = mismatch = words = 0;
+                    }
+                }
                 if (skip) {
                     dcb = NextPacket(dcb,
                                      header->type3.NumWords() + 1 + cond_exec->exec_count.Value());
@@ -1259,8 +1287,11 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
 }
 
 void Liverpool::HandleGetLodStats(const PM4CmdGetLodStats* get_lod) {
-    LOG_DEBUG(Render, "IT_GET_LOD_STATS: buffer = {:#x}, offset = {:#x}", get_lod->Address(),
-              get_lod->DataOffset());
+    static u32 diag_lod = 0;
+    if (diag_lod++ % 1000 < 3) {
+        LOG_INFO(Render_Vulkan, "DIAG lodstats n={} buffer={:#x} offset={:#x}", diag_lod,
+                 get_lod->Address(), get_lod->DataOffset());
+    }
 }
 
 Liverpool::CmdBuffer Liverpool::CopyCmdBuffers(std::span<const u32> dcb, std::span<const u32> ccb) {
