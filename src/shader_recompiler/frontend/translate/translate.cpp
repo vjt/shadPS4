@@ -1250,6 +1250,26 @@ void Translator::Translate(IR::Block* block, u32 start_pc, IR::Condition cond,
             continue;
         }
 
+        static constexpr std::array<u64, 9> diag_pgms{
+            0x1831202ae98e36a0, 0x24d2fa01895796c1, 0xfa49cf7494259b44,
+            0x10d89b35a17c2230, 0x16e84ced4b3dc782, 0xff5e9a4970bca2ac,
+            0x3436abd1b47f5714, 0x9ea6472327dcd6a1, 0xe22b9aa5d7a99052,
+        };
+        if (info.hw_stage == HwStage::Fragment && std::ranges::contains(diag_pgms, info.pgm_hash)) {
+            std::string ops;
+            for (u32 i = 0; i < inst.dst_count; ++i) {
+                ops += fmt::format(" d{}={}:{:#x}", i, u32(inst.dst[i].field), inst.dst[i].code);
+            }
+            for (u32 i = 0; i < inst.src_count; ++i) {
+                ops += fmt::format(" s{}={}:{:#x}", i, u32(inst.src[i].field), inst.src[i].code);
+            }
+            if (inst.category == InstCategory::DataShare) {
+                ops += fmt::format(" off={},{}", u32(inst.control.ds.offset0),
+                                   u32(inst.control.ds.offset1));
+            }
+            LOG_INFO(Render_Recompiler, "DIAG inst pgm={:#x} pc={:#06x} {}{}", info.pgm_hash,
+                     pc - inst.length, magic_enum::enum_name(inst.opcode), ops);
+        }
         TranslateInstruction(inst);
     }
     if (cond != IR::Condition::True && cond != IR::Condition::False) {
