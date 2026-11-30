@@ -231,6 +231,12 @@ void Translator::DS_WRITE(int bit_size, bool is_signed, bool is_pair, bool strid
     const IR::VectorReg data1{inst.src[2].code};
     const u32 offset = (inst.control.ds.offset1 << 8u) + inst.control.ds.offset0;
     if (info.hw_stage == HwStage::Fragment) {
+        LOG_INFO(Render_Recompiler,
+                 "DIAG lds w pgm={:#x} bits={} pair={} st64={} gds={} off0={} off1={} addr=v{} "
+                 "d0=v{} d1=v{}",
+                 info.pgm_hash, bit_size, is_pair, stride64, is_gds, u32(inst.control.ds.offset0),
+                 u32(inst.control.ds.offset1), u32(inst.src[0].code), u32(inst.src[1].code),
+                 u32(inst.src[2].code));
         ASSERT_MSG(bit_size == 32 || bit_size == 64, "Unexpected shared memory bit size: {}",
                    bit_size);
         const u32 dwords = bit_size / 32;
@@ -292,6 +298,11 @@ void Translator::DS_READ(int bit_size, bool is_signed, bool is_pair, bool stride
     IR::VectorReg dst_reg{inst.dst[0].code};
     const u32 offset = (inst.control.ds.offset1 << 8u) + inst.control.ds.offset0;
     if (info.hw_stage == HwStage::Fragment) {
+        LOG_INFO(Render_Recompiler,
+                 "DIAG lds r pgm={:#x} bits={} pair={} st64={} gds={} off0={} off1={} addr=v{} "
+                 "dst=v{}",
+                 info.pgm_hash, bit_size, is_pair, stride64, is_gds, u32(inst.control.ds.offset0),
+                 u32(inst.control.ds.offset1), u32(inst.src[0].code), u32(inst.dst[0].code));
         ASSERT_MSG(bit_size == 32 || bit_size == 64, "Unexpected shared memory bit size: {}",
                    bit_size);
         const u32 dwords = bit_size / 32;
