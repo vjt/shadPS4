@@ -336,6 +336,11 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested_info, Bindi
         new_image.flags &= ~ImageFlagBits::Dirty;
         // When creating a depth buffer through overlap resolution don't clear it on first use.
         new_image.info.meta_info.htile_clear_mask = 0;
+        LOG_INFO(Render_Vulkan,
+                 "DIAG overlap recreate addr={:#x} binding={} depth={}->{} uid={}->{} htile={:#x}",
+                 cache_image.info.guest_address, u32(binding), bool(cache_image.info.props.is_depth),
+                 bool(new_info.props.is_depth), cache_image.image_uid, new_image.image_uid,
+                 cache_image.info.meta_info.htile_addr);
         runtime.CopyColorAndDepth(&cache_image, &new_image);
 
         // Free the cache image.
@@ -767,12 +772,17 @@ ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc) {
 void TextureCache::RegisterMeta(VAddr address, MetaDataInfo info) {
     const auto it = surface_metas.find(address);
     if (it == surface_metas.end()) {
+        LOG_INFO(Render_Vulkan, "DIAG meta new addr={:#x} uid={} mask={:#x}", address,
+                 info.owner_uid, u32(info.clear_mask));
         surface_metas.emplace(address, info);
         return;
     }
 
     auto& registered = it->second;
     if (registered.type != info.type || registered.owner_uid != info.owner_uid) {
+        LOG_INFO(Render_Vulkan, "DIAG meta replace addr={:#x} uid={}->{} mask={:#x}->{:#x}", address,
+                 registered.owner_uid, info.owner_uid, u32(registered.clear_mask),
+                 u32(info.clear_mask));
         registered = info;
         return;
     }
@@ -785,6 +795,8 @@ void TextureCache::RegisterMeta(VAddr address, MetaDataInfo info) {
 void TextureCache::UnregisterMeta(VAddr address, u64 owner_uid) {
     const auto it = surface_metas.find(address);
     if (it != surface_metas.end() && it->second.owner_uid == owner_uid) {
+        LOG_INFO(Render_Vulkan, "DIAG meta erase addr={:#x} uid={} mask={:#x}", address, owner_uid,
+                 u32(it->second.clear_mask));
         surface_metas.erase(address);
     }
 }

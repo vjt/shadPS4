@@ -656,10 +656,15 @@ bool Rasterizer::IsComputeMetaClear(const Pipeline* pipeline) {
         // Assume if a shader writes metadata without address calculation, it is a clear shader.
         for (const auto& desc : info.buffers) {
             const VAddr address = desc.GetSharp(info).base_address;
-            if (!desc.IsSpecial() && desc.is_written && texture_cache.ClearMeta(address)) {
-                // Assume all slices were updates
-                LOG_TRACE(Render_Vulkan, "Metadata update skipped");
-                return true;
+            if (!desc.IsSpecial() && desc.is_written) {
+                const bool cleared = texture_cache.ClearMeta(address);
+                if (cleared || (info.pgm_hash & 0xffffffff) == 0x3961879c) {
+                    LOG_INFO(Render_Vulkan, "DIAG fill pgm={:#x} addr={:#x} size={:#x} meta={}",
+                             info.pgm_hash, address, desc.GetSharp(info).GetSize(), cleared);
+                }
+                if (cleared) {
+                    return true;
+                }
             }
         }
     }
@@ -1196,6 +1201,11 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
              regs.depth_control.depth_write_enable) ||
             texture_cache.IsMetaCleared(htile_address, slice);
         const bool is_stencil_clear = regs.depth_render_control.stencil_clear_enable;
+        if (is_depth_clear) {
+            LOG_INFO(Render_Vulkan, "DIAG ds clear z={:#x} htile={:#x} uid={} meta={}",
+                     regs.depth_buffer.DepthAddress(), htile_address, image.image_uid,
+                     texture_cache.IsMetaCleared(htile_address, slice));
+        }
         texture_cache.TouchMeta(htile_address, slice, false);
         ASSERT(desc.view_info.range.extent.levels == 1 && image.IsRegistered());
 
