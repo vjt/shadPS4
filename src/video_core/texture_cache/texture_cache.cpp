@@ -779,15 +779,19 @@ void TextureCache::RegisterMeta(VAddr address, MetaDataInfo info) {
     }
 
     auto& registered = it->second;
-    if (registered.type != info.type || registered.owner_uid != info.owner_uid) {
-        LOG_INFO(Render_Vulkan, "DIAG meta replace addr={:#x} uid={}->{} mask={:#x}->{:#x}", address,
-                 registered.owner_uid, info.owner_uid, u32(registered.clear_mask),
-                 u32(info.clear_mask));
+    if (registered.type != info.type) {
         registered = info;
         return;
     }
 
-    // Preserve the current clear state when the same render target is rebound.
+    // Preserve the current clear state when the surface is rebound, by another image too.
+    if (registered.owner_uid != info.owner_uid) {
+        LOG_INFO(Render_Vulkan, "DIAG meta owner addr={:#x} uid={}->{} mask={:#x}|{:#x}", address,
+                 registered.owner_uid, info.owner_uid, u32(registered.clear_mask),
+                 u32(info.clear_mask));
+        registered.owner_uid = info.owner_uid;
+        registered.clear_mask |= info.clear_mask;
+    }
     registered.owner_id = info.owner_id;
     registered.num_samples = info.num_samples;
 }
