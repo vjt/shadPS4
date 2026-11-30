@@ -1195,7 +1195,11 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
             (regs.depth_render_control.depth_clear_enable && regs.depth_control.depth_enable &&
              regs.depth_control.depth_write_enable) ||
             texture_cache.IsMetaCleared(htile_address, slice);
-        const bool is_stencil_clear = regs.depth_render_control.stencil_clear_enable;
+        // With stencil kept in HTILE a cleared tile reads the stencil clear value as well.
+        const bool is_stencil_clear =
+            regs.depth_render_control.stencil_clear_enable ||
+            (!regs.depth_buffer.stencil_info.tile_stencil_disable &&
+             texture_cache.IsMetaStencilCleared(htile_address, slice));
         texture_cache.TouchMeta(htile_address, slice, false);
         ASSERT(desc.view_info.range.extent.levels == 1 && image.IsRegistered());
 
@@ -1307,7 +1311,9 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
     ASSERT_MSG(address % 4 == 0 && num_bytes % 4 == 0,
                "FillBuffer address and size must be a multiple of 4 bytes");
     if (!is_gds) {
-        texture_cache.ClearMeta(address);
+        // SMem == 0 in an HTILE word puts the stencil of the tile in the clear state.
+        static constexpr u32 HtileSmemMask = 0x300;
+        texture_cache.ClearMeta(address, (value & HtileSmemMask) == 0);
         if (!buffer_cache.IsRegionGpuModified(address, num_bytes)) {
             u32* buffer = std::bit_cast<u32*>(address);
             std::fill(buffer, buffer + (num_bytes / sizeof(u32)), value);

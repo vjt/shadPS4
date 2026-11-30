@@ -224,6 +224,7 @@ public:
         u64 owner_uid{};
         u32 num_samples = 1;
         s32 clear_mask = -1;
+        bool stencil_cleared = false;
     };
 
     /// Returns metadata information if the specified address belongs to a live image.
@@ -261,11 +262,21 @@ public:
         return false;
     }
 
+    /// Returns true if the clear of a slice of the specified HTILE surface covers stencil.
+    bool IsMetaStencilCleared(VAddr address, u32 slice) const {
+        const auto& it = surface_metas.find(address);
+        if (it != surface_metas.end()) {
+            return it->second.stencil_cleared && (it->second.clear_mask & (1u << slice));
+        }
+        return false;
+    }
+
     /// Clears all slices of the specified metadata surface.
-    bool ClearMeta(VAddr address) {
+    bool ClearMeta(VAddr address, bool stencil = false) {
         auto it = surface_metas.find(address);
         if (it != surface_metas.end()) {
             it->second.clear_mask = u32(-1);
+            it->second.stencil_cleared = stencil;
             return true;
         }
         return false;
