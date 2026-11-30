@@ -659,6 +659,7 @@ bool Rasterizer::IsComputeMetaClear(const Pipeline* pipeline) {
             if (!desc.IsSpecial() && desc.is_written && texture_cache.ClearMeta(address)) {
                 // Assume all slices were updates
                 LOG_TRACE(Render_Vulkan, "Metadata update skipped");
+                LOG_INFO(Render_Vulkan, "DIAG meta compute clear addr={:#x}", address);
                 return true;
             }
         }
@@ -1196,10 +1197,28 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
              regs.depth_control.depth_write_enable) ||
             texture_cache.IsMetaCleared(htile_address, slice);
         // With stencil kept in HTILE a cleared tile reads the stencil clear value as well.
+        static const bool diag_no_fix = std::getenv("NO_HTILE_STENCIL") != nullptr;
+        const bool diag_meta = texture_cache.IsMetaCleared(htile_address, slice);
+        const bool diag_meta_s = texture_cache.IsMetaStencilCleared(htile_address, slice);
         const bool is_stencil_clear =
             regs.depth_render_control.stencil_clear_enable ||
-            (!regs.depth_buffer.stencil_info.tile_stencil_disable &&
+            (!diag_no_fix && !regs.depth_buffer.stencil_info.tile_stencil_disable &&
              texture_cache.IsMetaStencilCleared(htile_address, slice));
+        if (is_depth_clear || is_stencil_clear) {
+            LOG_INFO(Render_Vulkan,
+                     "DIAG ds clear d={} s={} reg_d={} reg_s={} meta={} meta_s={} tsd={} "
+                     "stencil_info={:#x} z_info={:#x} htile={:#x} z={:#x} s_valid={} s_en={} "
+                     "d_en={} dw_en={} s_clear={:#x}",
+                     is_depth_clear, is_stencil_clear,
+                     u32(regs.depth_render_control.depth_clear_enable),
+                     u32(regs.depth_render_control.stencil_clear_enable), diag_meta, diag_meta_s,
+                     u32(regs.depth_buffer.stencil_info.tile_stencil_disable),
+                     std::bit_cast<u32>(regs.depth_buffer.stencil_info),
+                     std::bit_cast<u32>(regs.depth_buffer.z_info), htile_address,
+                     regs.depth_buffer.DepthAddress(), regs.depth_buffer.StencilValid(),
+                     u32(regs.depth_control.stencil_enable), u32(regs.depth_control.depth_enable),
+                     u32(regs.depth_control.depth_write_enable), u32(regs.stencil_clear));
+        }
         texture_cache.TouchMeta(htile_address, slice, false);
         ASSERT(desc.view_info.range.extent.levels == 1 && image.IsRegistered());
 
@@ -1313,7 +1332,10 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
     if (!is_gds) {
         // SMem == 0 in an HTILE word puts the stencil of the tile in the clear state.
         static constexpr u32 HtileSmemMask = 0x300;
-        texture_cache.ClearMeta(address, (value & HtileSmemMask) == 0);
+        if (texture_cache.ClearMeta(address, (value & HtileSmemMask) == 0)) {
+            LOG_INFO(Render_Vulkan, "DIAG meta fill addr={:#x} size={:#x} value={:#x}", address,
+                     num_bytes, value);
+        }
         if (!buffer_cache.IsRegionGpuModified(address, num_bytes)) {
             u32* buffer = std::bit_cast<u32*>(address);
             std::fill(buffer, buffer + (num_bytes / sizeof(u32)), value);
