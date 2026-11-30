@@ -79,7 +79,8 @@ bool Rasterizer::FilterDraw() {
         return false;
     }
     if (regs.primitive_type == AmdGpu::PrimitiveType::None) {
-        LOG_TRACE(Render_Vulkan, "Primitive type 'None' skipped");
+        LOG_INFO(Render_Vulkan, "DIAG skip primnone stages={:#x} idx={}",
+                 u32(regs.stage_enable.raw), u32(regs.num_indices));
         ScopedMarkerInsert("PrimitiveTypeNone");
         return false;
     }
@@ -199,6 +200,10 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     const auto& regs = liverpool->regs;
     const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline();
     if (!pipeline) {
+        LOG_INFO(Render_Vulkan,
+                 "DIAG skip nopipe stages={:#x} prim={} idx={} gs_onchip={} strmout={:#x}",
+                 u32(regs.stage_enable.raw), u32(regs.primitive_type), u32(regs.num_indices),
+                 u32(regs.vgt_gs_mode.onchip), u32(regs.vgt_strmout_config.raw));
         return;
     }
 
@@ -258,6 +263,22 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
         .is_indirect = true,
     };
     const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline(params);
+    {
+        const auto& r = liverpool->regs;
+        const u32* a = std::bit_cast<const u32*>(arg_address + offset);
+        if (!pipeline) {
+            LOG_INFO(Render_Vulkan,
+                     "DIAG skip nopipe-ind stages={:#x} prim={} gs_onchip={} strmout={:#x}",
+                     u32(r.stage_enable.raw), u32(r.primitive_type), u32(r.vgt_gs_mode.onchip),
+                     u32(r.vgt_strmout_config.raw));
+        } else if (a[0] == 0 || a[1] == 0) {
+            LOG_INFO(Render_Vulkan,
+                     "DIAG ind zero addr={:#x} n={} idx={} inst={} indexed={} count_addr={:#x} "
+                     "gpu={}",
+                     arg_address + offset, max_count, a[0], a[1], is_indexed, count_address,
+                     buffer_cache.IsRegionGpuModified(arg_address + offset, stride * max_count));
+        }
+    }
     if (!pipeline) {
         return;
     }
