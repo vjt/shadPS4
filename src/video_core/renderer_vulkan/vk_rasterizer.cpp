@@ -20,9 +20,21 @@
 #include "video_core/texture_cache/image_view.h"
 #include "video_core/texture_cache/texture_cache.h"
 
+#include <map>
 #include <vulkan/vulkan_format_traits.hpp>
 
 namespace Vulkan {
+
+// DIAG: stencil planes of the depth targets seen so far (stencil address -> size).
+static std::map<VAddr, u64> diag_stencil;
+static VAddr DiagStencilHit(VAddr addr, u64 size) {
+    for (const auto& [s_addr, s_size] : diag_stencil) {
+        if (addr < s_addr + s_size && s_addr < addr + size) {
+            return s_addr;
+        }
+    }
+    return 0;
+}
 
 static Shader::PushData MakeUserData(const AmdGpu::Regs& regs) {
     // TODO(roamic): Add support for multiple viewports and geometry shaders when ViewportIndex
@@ -430,6 +442,21 @@ void Rasterizer::OnFence() {
 }
 
 bool Rasterizer::BindResources(const Pipeline* pipeline) {
+    if (pipeline->IsCompute()) {
+        const auto& info = pipeline->GetStage(Shader::SwStage::Compute);
+        for (const auto& desc : info.buffers) {
+            if (desc.IsSpecial()) {
+                continue;
+            }
+            const auto sharp = desc.GetSharp(info);
+            if (const VAddr hit = DiagStencilHit(sharp.base_address, sharp.GetSize())) {
+                LOG_INFO(Render_Vulkan,
+                         "DIAG cs buf addr={:#x} size={:#x} written={} stencil={:#x} pgm={:#x}",
+                         sharp.base_address, sharp.GetSize(), desc.is_written, hit,
+                         info.pgm_hash);
+            }
+        }
+    }
     if (IsComputeImageCopy(pipeline) || IsComputeMetaClear(pipeline) ||
         IsComputeImageClear(pipeline)) {
         return false;
@@ -659,7 +686,17 @@ bool Rasterizer::IsComputeMetaClear(const Pipeline* pipeline) {
             if (!desc.IsSpecial() && desc.is_written && texture_cache.ClearMeta(address)) {
                 // Assume all slices were updates
                 LOG_TRACE(Render_Vulkan, "Metadata update skipped");
-                LOG_INFO(Render_Vulkan, "DIAG meta compute clear addr={:#x}", address);
+                LOG_INFO(Render_Vulkan, "DIAG meta compute clear addr={:#x} pgm={:#x}", address,
+                         info.pgm_hash);
+                for (const auto& d : info.buffers) {
+                    if (d.IsSpecial()) {
+                        continue;
+                    }
+                    const auto sh = d.GetSharp(info);
+                    LOG_INFO(Render_Vulkan,
+                             "DIAG meta clear buf addr={:#x} size={:#x} written={} pgm={:#x}",
+                             sh.base_address, sh.GetSize(), d.is_written, info.pgm_hash);
+                }
                 return true;
             }
         }
@@ -855,6 +892,11 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
             const auto vsharp = desc.GetSharp(stage);
             u64 size =
                 vsharp.base_address != 0 ? MappedSize(vsharp.base_address, vsharp.GetSize()) : 0;
+            if (const VAddr hit = DiagStencilHit(vsharp.base_address, size)) {
+                LOG_INFO(Render_Vulkan,
+                         "DIAG bind buf addr={:#x} size={:#x} written={} stencil={:#x} pgm={:#x}",
+                         vsharp.base_address, size, desc.is_written, hit, stage.pgm_hash);
+            }
             if (size == 0) {
                 buffer_infos.emplace_back(VK_NULL_HANDLE, 0, VK_WHOLE_SIZE);
             } else {
@@ -929,6 +971,12 @@ void Rasterizer::PrepareTextures(const Shader::Info& stage, Shader::Backend::Bin
         const auto tsharp = image_desc.GetSharp(stage);
         const auto data_fmt = tsharp.GetDataFmt();
         const auto num_fmt = tsharp.GetNumberFmt();
+        if (const VAddr hit = DiagStencilHit(tsharp.Address(), 1)) {
+            LOG_INFO(Render_Vulkan,
+                     "DIAG img addr={:#x} {}x{} fmt={} written={} stencil={:#x} pgm={:#x}",
+                     tsharp.Address(), u32(tsharp.width) + 1, u32(tsharp.height) + 1,
+                     u32(data_fmt), image_desc.is_written, hit, stage.pgm_hash);
+        }
         if (tsharp.Address() == 0 || data_fmt == AmdGpu::DataFormat::FormatInvalid) {
             image_bindings[num_images++].image_id = {};
             write_image_descriptor(image_idx, 1, image_desc.is_written);
@@ -1142,6 +1190,10 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
         const auto mip = image_view.info.range.base.level;
 
         const auto& col_buf = regs.color_buffers[cb];
+        if (const VAddr hit = DiagStencilHit(image->info.guest_address, image->info.guest_size)) {
+            LOG_INFO(Render_Vulkan, "DIAG color target addr={:#x} size={:#x} stencil={:#x}",
+                     image->info.guest_address, image->info.guest_size, hit);
+        }
         const bool is_clear = texture_cache.IsMetaCleared(col_buf.CmaskAddress(), slice);
         texture_cache.TouchMeta(col_buf.CmaskAddress(), slice, false);
 
@@ -1218,6 +1270,15 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
                      regs.depth_buffer.DepthAddress(), regs.depth_buffer.StencilValid(),
                      u32(regs.depth_control.stencil_enable), u32(regs.depth_control.depth_enable),
                      u32(regs.depth_control.depth_write_enable), u32(regs.stencil_clear));
+        }
+        if (desc.info.stencil_addr != 0 && desc.info.stencil_size != 0 &&
+            diag_stencil.emplace(desc.info.stencil_addr, desc.info.stencil_size).second) {
+            LOG_INFO(Render_Vulkan,
+                     "DIAG ds target z={:#x} zsize={:#x} s={:#x} ssize={:#x} htile={:#x} "
+                     "s_read={:#x} s_write={:#x}",
+                     desc.info.guest_address, desc.info.guest_size, desc.info.stencil_addr,
+                     desc.info.stencil_size, htile_address, regs.depth_buffer.StencilAddress(),
+                     regs.depth_buffer.StencilWriteAddress());
         }
         texture_cache.TouchMeta(htile_address, slice, false);
         ASSERT(desc.view_info.range.extent.levels == 1 && image.IsRegistered());
@@ -1336,6 +1397,12 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
             LOG_INFO(Render_Vulkan, "DIAG meta fill addr={:#x} size={:#x} value={:#x}", address,
                      num_bytes, value);
         }
+        if (const VAddr hit = DiagStencilHit(address, num_bytes); hit || num_bytes >= 0x10000) {
+            LOG_INFO(Render_Vulkan,
+                     "DIAG fill addr={:#x} size={:#x} value={:#x} stencil={:#x} gpu_mod={}",
+                     address, num_bytes, value, hit,
+                     buffer_cache.IsRegionGpuModified(address, num_bytes));
+        }
         if (!buffer_cache.IsRegionGpuModified(address, num_bytes)) {
             u32* buffer = std::bit_cast<u32*>(address);
             std::fill(buffer, buffer + (num_bytes / sizeof(u32)), value);
@@ -1353,6 +1420,16 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
 }
 
 void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, bool src_gds) {
+    if (!dst_gds && !src_gds) {
+        const VAddr dst_hit = DiagStencilHit(dst, num_bytes);
+        const VAddr src_hit = DiagStencilHit(src, num_bytes);
+        if (dst_hit || src_hit) {
+            LOG_INFO(Render_Vulkan,
+                     "DIAG copy dst={:#x} src={:#x} size={:#x} dst_stencil={:#x} "
+                     "src_stencil={:#x}",
+                     dst, src, num_bytes, dst_hit, src_hit);
+        }
+    }
     if (!dst_gds && !buffer_cache.IsRegionGpuModified(dst, num_bytes)) {
         if (!src_gds && !buffer_cache.IsRegionGpuModified(src, num_bytes) &&
             !texture_cache.FindImageFromRange(src, num_bytes)) {
