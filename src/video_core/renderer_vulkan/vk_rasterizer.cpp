@@ -21,12 +21,15 @@
 #include "video_core/texture_cache/texture_cache.h"
 
 #include <map>
+#include <set>
 #include <vulkan/vulkan_format_traits.hpp>
 
 namespace Vulkan {
 
 // DIAG: stencil planes of the depth targets seen so far (stencil address -> size).
 static std::map<VAddr, u64> diag_stencil;
+// DIAG: stencil planes a compute shader has written whole since their depth target was bound.
+static std::set<VAddr> diag_stencil_fill;
 static VAddr DiagStencilHit(VAddr addr, u64 size) {
     for (const auto& [s_addr, s_size] : diag_stencil) {
         if (addr < s_addr + s_size && s_addr < addr + size) {
@@ -454,6 +457,22 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
                          "DIAG cs buf addr={:#x} size={:#x} written={} stencil={:#x} pgm={:#x}",
                          sharp.base_address, sharp.GetSize(), desc.is_written, hit,
                          info.pgm_hash);
+                for (const auto& d : info.buffers) {
+                    if (d.IsSpecial()) {
+                        continue;
+                    }
+                    const auto sh = d.GetSharp(info);
+                    if (sh.base_address != 0 && sh.GetSize() >= 4 && sh.GetSize() <= 16) {
+                        LOG_INFO(Render_Vulkan, "DIAG cs fill arg size={:#x} value={:#x} pgm={:#x}",
+                                 sh.GetSize(), *std::bit_cast<const u32*>(sh.base_address),
+                                 info.pgm_hash);
+                    }
+                }
+                static const bool hs_clear = std::getenv("HS_CLEAR") != nullptr;
+                if (hs_clear && desc.is_written && hit == sharp.base_address &&
+                    sharp.GetSize() == diag_stencil[hit]) {
+                    diag_stencil_fill.insert(hit);
+                }
             }
         }
     }
@@ -1252,8 +1271,14 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
         static const bool diag_no_fix = std::getenv("NO_HTILE_STENCIL") != nullptr;
         const bool diag_meta = texture_cache.IsMetaCleared(htile_address, slice);
         const bool diag_meta_s = texture_cache.IsMetaStencilCleared(htile_address, slice);
+        const bool diag_fill = diag_stencil_fill.erase(desc.info.stencil_addr) != 0;
+        if (diag_fill) {
+            LOG_INFO(Render_Vulkan, "DIAG ds stencil fill clear s={:#x} storage={} s_en={}",
+                     desc.info.stencil_addr, desc.view_info.is_storage,
+                     u32(regs.depth_control.stencil_enable));
+        }
         const bool is_stencil_clear =
-            regs.depth_render_control.stencil_clear_enable ||
+            diag_fill || regs.depth_render_control.stencil_clear_enable ||
             (!diag_no_fix && !regs.depth_buffer.stencil_info.tile_stencil_disable &&
              texture_cache.IsMetaStencilCleared(htile_address, slice));
         if (is_depth_clear || is_stencil_clear) {
