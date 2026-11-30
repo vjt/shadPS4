@@ -966,7 +966,16 @@ void TextureCache::RefreshStencil(Image& image) {
         return;
     }
     image.flags &= ~ImageFlagBits::StencilDirty;
-    if (image.info.num_samples > 1) {
+    static const bool diag_off = std::getenv("NO_STENCIL_UPLOAD") != nullptr;
+    LOG_INFO(Render_Vulkan,
+             "DIAG stencil upload z={:#x} s={:#x} size={:#x} tile_mode={} z_tile_mode={} "
+             "samples={} tiled={} gpu_mod={} off={}",
+             image.info.guest_address, image.info.stencil_addr, image.info.stencil_size,
+             u32(image.info.stencil_tile_mode), u32(image.info.tile_mode), image.info.num_samples,
+             u32(image.info.props.is_tiled),
+             buffer_cache.IsRegionGpuModified(image.info.stencil_addr, image.info.stencil_size),
+             diag_off);
+    if (diag_off || image.info.num_samples > 1) {
         return;
     }
 
