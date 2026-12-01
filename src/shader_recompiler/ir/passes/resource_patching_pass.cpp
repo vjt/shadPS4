@@ -692,7 +692,15 @@ void PatchImageSampleArgs(IR::Inst& inst, Info& info, const ImageResource& image
         // The offsets are six-bit signed integers: X=[5:0], Y=[13:8], and Z=[21:16].
         IR::Value arg = get_addr_reg(addr_reg++);
         if (const IR::Inst* offset_inst = arg.TryInst()) {
-            ASSERT(offset_inst->GetOpcode() == IR::Opcode::BitCastF32U32);
+            if (offset_inst->GetOpcode() != IR::Opcode::BitCastF32U32) {
+                std::string args;
+                for (size_t i = 0; i < offset_inst->NumArgs(); ++i) {
+                    const IR::Inst* a = offset_inst->Arg(i).TryInst();
+                    args += a ? fmt::format("{} ", IR::NameOf(a->GetOpcode())) : "imm ";
+                }
+                UNREACHABLE_MSG("DIAG offset opcode {} args [{}] pc {:#x}",
+                                IR::NameOf(offset_inst->GetOpcode()), args, u32(inst_info.pc));
+            }
             arg = offset_inst->Arg(0);
         }
 
