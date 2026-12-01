@@ -11,6 +11,8 @@
 // However touching this file yields a global recompilation as this header is included almost
 // everywhere. So let's just move the handling of the failed assert to a single cpp file.
 
+void assert_fail_log(const char* file, int line, const char* func, fmt::string_view format,
+                     fmt::format_args args);
 void assert_fail_impl();
 [[noreturn]] void unreachable_impl();
 
@@ -25,16 +27,14 @@ namespace Common::Detail {
 template <typename... Args>
 SHAD_NO_INLINE void AssertFail(const char* file, int line, const char* func,
                                fmt::format_string<Args...> format, Args... args) {
-    Common::Log::VLog(Common::Log::Class::Debug, Common::Log::Level::Critical, file, line, func,
-                      format, fmt::make_format_args(args...));
+    assert_fail_log(file, line, func, format, fmt::make_format_args(args...));
     assert_fail_impl();
 }
 
 template <typename... Args>
 [[noreturn]] SHAD_NO_INLINE void UnreachableFail(const char* file, int line, const char* func,
                                                  fmt::format_string<Args...> format, Args... args) {
-    Common::Log::VLog(Common::Log::Class::Debug, Common::Log::Level::Critical, file, line, func,
-                      format, fmt::make_format_args(args...));
+    assert_fail_log(file, line, func, format, fmt::make_format_args(args...));
     unreachable_impl();
 }
 
