@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <atomic>
 #include <utility>
+#include <fmt/format.h>
 #include "common/adaptive_mutex.h"
 #include "common/assert.h"
 #include "common/debug.h"
@@ -121,6 +123,45 @@ struct PageManager::Impl {
         locks.reserve(start_page, end_page);
     }
 
+    // test: bytes of the range inside the GPU mapped ranges, first address outside them
+    u64 DbgMappedBytes(VAddr addr, u64 size, VAddr* hole) {
+        u64 mapped = 0;
+        VAddr next = addr;
+        VAddr first_hole = 0;
+        rasterizer->ForEachMappedRangeInRange(addr, size, [&](const auto& range) {
+            if (first_hole == 0 && range.lower() > next) {
+                first_hole = next;
+            }
+            mapped += range.upper() - range.lower();
+            next = range.upper();
+        });
+        if (first_hole == 0 && next < addr + size) {
+            first_hole = next;
+        }
+        if (hole) {
+            *hole = first_hole;
+        }
+        return mapped;
+    }
+
+    // test: the buffer tracker protecting pages outside the GPU mapped ranges
+    void DbgBufferTrack(VAddr addr, u64 size, u64 pages) {
+        static std::atomic<u32> lines{0};
+        if (lines >= 200 || rasterizer->IsMapped(addr, size)) {
+            return;
+        }
+        ++lines;
+        VAddr hole = 0;
+        const u64 mapped = DbgMappedBytes(addr, size, &hole);
+        VideoCore::TextureCache::DbgUnmap unmap{};
+        rasterizer->GetTextureCache().DbgLastUnmap(addr, size, &unmap);
+        fmt::print(stderr,
+                   "STALETRACK tag=buffer track={:x}+{:x} pages={} mapped={:x}/{:x} hole={:x} "
+                   "unmap={:x}+{:x}@{} remapped={}\n",
+                   addr, size, pages, mapped, size, hole, unmap.addr, unmap.size, unmap.tick,
+                   unmap.remapped);
+    }
+
     void UpdatePageWatchers(VAddr addr, u64 size, PageOp write_op) {
         const u64 page_start = addr >> PM_PAGE_BITS;
         const u64 page_end = Common::DivCeil(addr + size, PM_PAGE_SIZE);
@@ -204,6 +245,9 @@ struct PageManager::Impl {
         u64 range_begin = base_page + page_start;
         u64 range_pages = 0;
         u64 potential_pages = 0;
+        u64 dbg_first = 0;
+        u64 dbg_last = 0;
+        u64 dbg_pages = 0;
 
         const auto release_pending = [&] {
             if (range_pages > 0) {
@@ -230,6 +274,12 @@ struct PageManager::Impl {
             const bool update_write = write_op != PageOp::None && write_mask.GetPage(page);
             const bool update_read = read_op != PageOp::None && read_mask.GetPage(page);
             const auto new_perms = state->Update(write_op, update_write, read_op, update_read);
+            if (update_write && write_op == PageOp::Track) {
+                if (dbg_pages++ == 0) {
+                    dbg_first = base_page + page;
+                }
+                dbg_last = base_page + page;
+            }
 
             if (new_perms != perms) [[unlikely]] {
                 // If the protection changed add pending (un)protect action
@@ -259,6 +309,11 @@ struct PageManager::Impl {
             if (auto* lock = locks.find(base_page + page)) {
                 lock->unlock();
             }
+        }
+
+        if (dbg_pages != 0) {
+            DbgBufferTrack(dbg_first << PM_PAGE_BITS, (dbg_last - dbg_first + 1) << PM_PAGE_BITS,
+                           dbg_pages);
         }
     }
 
@@ -486,6 +541,28 @@ void PageManager::UpdatePageWatchersForRegion(VAddr base_addr, const Bounds& bou
                                               const RegionBits& read_mask, PageOp write_op,
                                               PageOp read_op) const {
     impl->UpdatePageWatchersForRegion(base_addr, bounds, write_mask, read_mask, write_op, read_op);
+}
+
+u64 PageManager::DbgMappedBytes(VAddr addr, u64 size, VAddr* hole) const {
+    return impl->DbgMappedBytes(addr, size, hole);
+}
+
+u32 PageManager::DbgWatchedPages(VAddr addr, u64 size, VAddr* first, u32* watchers) const {
+    u32 pages = 0;
+    const u64 page_start = addr >> PM_PAGE_BITS;
+    const u64 page_end =
+        std::min<u64>(Common::DivCeil(addr + size, PM_PAGE_SIZE), Impl::NUM_ADDRESS_PAGES);
+    for (u64 page = page_start; page < page_end; ++page) {
+        const auto* state = impl->cached_pages.find(page);
+        if (!state || state->num_write_watchers == 0) {
+            continue;
+        }
+        if (pages++ == 0) {
+            *first = page << PM_PAGE_BITS;
+            *watchers = state->num_write_watchers;
+        }
+    }
+    return pages;
 }
 
 } // namespace VideoCore

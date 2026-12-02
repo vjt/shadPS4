@@ -193,6 +193,14 @@ public:
     u64 head_hash{};
     u64 tail_hash{};
 
+    // test: tick of registration, last shader and T# view that looked the image up
+    u64 dbg_born{};
+    u64 dbg_pgm{};
+    u32 dbg_slot{};
+    u32 dbg_view_base{};
+    u32 dbg_view_levels{};
+    u32 dbg_min_lod{};
+
     struct {
         u32 texture : 1;
         u32 storage : 1;

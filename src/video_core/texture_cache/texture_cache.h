@@ -3,8 +3,10 @@
 
 #pragma once
 
+#include <array>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <thread>
 #include <unordered_set>
 #include <absl/container/flat_hash_map.h>
@@ -155,10 +157,10 @@ public:
     void AssociateStencil(ImageId depth_id, const ImageInfo& depth_info);
 
     /// Updates image contents if it was modified by CPU.
-    void UpdateImage(ImageId image_id) {
+    void UpdateImage(ImageId image_id, const char* dbg_tag = "UpdateImage") {
         Image& image = slot_images[image_id];
         TouchImage(image);
-        TrackImage(image_id);
+        TrackImage(image_id, dbg_tag);
         RefreshImage(image);
         RefreshStencil(image);
     }
@@ -292,6 +294,29 @@ public:
     /// Runs the garbage collector.
     void RunGarbageCollector();
 
+    /// test: an unmap that reached the texture cache and the images it took away.
+    struct DbgUnmap {
+        VAddr addr{};
+        u64 size{};
+        u64 tick{};
+        u32 frame{};
+        u32 images{};
+        u32 left{};
+        bool busy{};
+        bool remapped{};
+        bool reported{};
+        std::string summary;
+    };
+
+    /// test: the last unmap that intersects the range, false if the ring holds none.
+    bool DbgLastUnmap(VAddr addr, u64 size, DbgUnmap* out);
+
+    /// test: marks the unmaps that intersect a range mapped again.
+    void DbgNoteMap(VAddr addr, u64 size);
+
+    /// test: registered images that are tracked inside the range, the first one found.
+    u32 DbgTrackedImages(VAddr addr, u64 size, VAddr* first_addr, u64* first_size);
+
     template <typename Func>
     void ForEachImageInRegion(VAddr cpu_addr, size_t size, Func&& func) {
         using FuncReturn = typename std::invoke_result<Func, ImageId, Image&>::type;
@@ -371,7 +396,13 @@ private:
     void UnregisterImage(ImageId image);
 
     /// Track CPU reads and writes for image
-    void TrackImage(ImageId image_id);
+    void TrackImage(ImageId image_id, const char* dbg_tag = "TrackImage");
+
+    /// test: reports a Track of a range outside the GPU mapped ranges or of an unmapped one.
+    void DbgStaleTrack(const Image& image, VAddr addr, u64 size, const char* tag);
+
+    /// test: the last unmap that intersects the range, with dbg_mutex held.
+    DbgUnmap* DbgFindUnmap(VAddr addr, u64 size);
 
     /// Stop tracking CPU reads and writes for image
     void UntrackImage(ImageId image_id);
@@ -436,6 +467,12 @@ private:
     std::mutex download_images_mutex;
     std::optional<u64> download_tick;
     absl::flat_hash_map<VAddr, MetaDataInfo> surface_metas;
+    std::array<DbgUnmap, 1024> dbg_unmaps{};
+    u64 dbg_num_unmaps{};
+    u32 dbg_unmap_lines{};
+    u32 dbg_stale_lines{};
+    absl::flat_hash_map<VAddr, u32> dbg_stale_seen;
+    std::mutex dbg_mutex;
 };
 DECLARE_ENUM_FLAG_OPERATORS(TextureCache::DownloadMemoryFlags)
 
