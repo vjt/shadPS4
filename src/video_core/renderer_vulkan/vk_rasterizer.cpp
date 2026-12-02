@@ -1458,18 +1458,21 @@ void Rasterizer::RegisterMemory(VAddr addr, u64 size) {
 
 void Rasterizer::UnmapMemory(VAddr addr, u64 size) {
     // test: the order numbers of the watcher updates around each step of the unmap
-    VideoCore::DbgWatchCtx dbg_ctx{"Unmap"};
     std::array<u32, 4> dbg_seq{};
     dbg_seq[0] = page_manager.DbgSeq();
-    buffer_cache.InvalidateMemory(addr, size);
-    dbg_seq[1] = page_manager.DbgSeq();
-    liverpool->SendCommand<true>([this, addr, size] { texture_cache.UnmapMemory(addr, size); });
-    dbg_seq[2] = page_manager.DbgSeq();
-    {
-        std::scoped_lock lock{mapped_ranges_mutex};
-        mapped_ranges -= decltype(mapped_ranges)::interval_type::right_open(addr, addr + size);
-    }
-    dbg_seq[3] = page_manager.DbgSeq();
+    // On the GPU thread, so that nothing tracks the range again before it leaves mapped_ranges.
+    liverpool->SendCommand<true>([this, addr, size, &dbg_seq] {
+        VideoCore::DbgWatchCtx dbg_ctx{"Unmap"};
+        buffer_cache.InvalidateMemory(addr, size, true);
+        dbg_seq[1] = page_manager.DbgSeq();
+        texture_cache.UnmapMemory(addr, size);
+        dbg_seq[2] = page_manager.DbgSeq();
+        {
+            std::scoped_lock lock{mapped_ranges_mutex};
+            mapped_ranges -= decltype(mapped_ranges)::interval_type::right_open(addr, addr + size);
+        }
+        dbg_seq[3] = page_manager.DbgSeq();
+    });
     // test: the watchers the unmap left on the range and who holds them
     page_manager.DbgNoteRange(false, addr, size, dbg_seq);
     page_manager.DbgWatchOwners(false, addr, size);
