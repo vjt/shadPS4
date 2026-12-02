@@ -20,6 +20,8 @@
 #include "video_core/texture_cache/image_view.h"
 #include "video_core/texture_cache/texture_cache.h"
 
+#include <atomic>
+#include <fmt/format.h>
 #include <vulkan/vulkan_format_traits.hpp>
 
 namespace Vulkan {
@@ -964,6 +966,12 @@ void Rasterizer::PrepareTextures(const Shader::Info& stage, Shader::Backend::Bin
 
             image_id = texture_cache.FindImage(desc);
             auto* image = &texture_cache.GetImage(image_id);
+            // test: who looked the image up, for STALETRACK
+            image->dbg_pgm = stage.pgm_hash;
+            image->dbg_slot = image_idx;
+            image->dbg_view_base = desc.view_info.range.base.level;
+            image->dbg_view_levels = desc.view_info.range.extent.levels;
+            image->dbg_min_lod = desc.view_info.min_lod;
             if (auto depth_image_id = texture_cache.GetAssociatedDepth(*image)) {
                 // If this image has an associated depth image, it's a stencil attachment.
                 // Redirect the access to the actual depth-stencil buffer.
@@ -1033,7 +1041,7 @@ void Rasterizer::BindTextures(u32 num_images) {
         }
         auto& image = texture_cache.GetImage(image_id);
         if (desc.IsSubrectTexture(image.info)) {
-            texture_cache.UpdateImage(image_id);
+            texture_cache.UpdateImage(image_id, "BindTextures:subrect");
             runtime.RefreshSubrect(image, desc.info);
         }
     }
@@ -1134,7 +1142,7 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
             image_id = bound_images.emplace_back(texture_cache.FindImage(desc));
             image = &texture_cache.GetImage(image_id);
         }
-        texture_cache.UpdateImage(image_id);
+        texture_cache.UpdateImage(image_id, "BeginRendering");
         runtime.SetBackingSamples(image, key.color_samples[cb]);
         const auto& image_view = texture_cache.FindRenderTarget(image_id, desc);
         const auto slice = image_view.info.range.base.layer;
@@ -1409,9 +1417,27 @@ u64 Rasterizer::MappedSize(VAddr addr, u64 size) {
 }
 
 void Rasterizer::MapMemory(VAddr addr, u64 size) {
+    // test: the unmaps of this range are over
+    texture_cache.DbgNoteMap(addr, size);
     {
         std::scoped_lock lock{mapped_ranges_mutex};
         mapped_ranges += decltype(mapped_ranges)::interval_type::right_open(addr, addr + size);
+    }
+    // test: write watchers that outlived the last mapping of the range
+    static std::atomic<u32> dbg_lines{0};
+    VAddr dbg_first = 0;
+    u32 dbg_watchers = 0;
+    const u32 dbg_pages = page_manager.DbgWatchedPages(addr, size, &dbg_first, &dbg_watchers);
+    if (dbg_pages != 0 && dbg_lines < 200) {
+        ++dbg_lines;
+        VAddr image_addr = 0;
+        u64 image_size = 0;
+        const u32 images = texture_cache.DbgTrackedImages(addr, size, &image_addr, &image_size);
+        fmt::print(stderr,
+                   "STALEWATCH map={:x} size={} pages={} first={:x} w={} imgs={} img={:x}+{:x} "
+                   "tick={} frame={}\n",
+                   addr, size, dbg_pages, dbg_first, dbg_watchers, images, image_addr, image_size,
+                   scheduler.CurrentTick(), DebugState.GetFrameNum());
     }
     // A new mapping is writable, whatever the page watchers left on the range say.
     buffer_cache.MapMemory(addr, size);

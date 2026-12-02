@@ -46,6 +46,12 @@ public:
                                      const RegionBits& write_mask, const RegionBits& read_mask,
                                      PageOp write_op, PageOp read_op) const;
 
+    /// test: bytes of the range inside the GPU mapped ranges, first address outside them.
+    u64 DbgMappedBytes(VAddr addr, u64 size, VAddr* hole) const;
+
+    /// test: pages of the range with write watchers, the first one and its count.
+    u32 DbgWatchedPages(VAddr addr, u64 size, VAddr* first, u32* watchers) const;
+
     /// Returns page aligned address.
     static constexpr VAddr GetPageAddr(VAddr addr) {
         return Common::AlignDown(addr, PM_PAGE_SIZE);

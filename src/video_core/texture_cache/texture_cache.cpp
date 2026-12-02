@@ -2,13 +2,17 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <atomic>
 #include <limits>
+#include <string>
+#include <fmt/format.h>
 #include <xxhash.h>
 
 #include "common/assert.h"
 #include "common/debug.h"
 #include "common/div_ceil.h"
 #include "common/hash.h"
+#include "core/debug_state.h"
 #include "core/emulator_settings.h"
 #include "core/memory/kernel.h"
 #include "video_core/amdgpu/liverpool.h"
@@ -264,13 +268,156 @@ void TextureCache::MarkAsMaybeGpuDirty(VAddr addr, size_t size) {
     });
 }
 
+static void DbgPrintUnmap(const TextureCache::DbgUnmap& unmap) {
+    fmt::print(stderr, "UNMAPIMG range={:x}+{:x} tick={} frame={} busy={} imgs={} left={}{}\n",
+               unmap.addr, unmap.size, unmap.tick, unmap.frame, unmap.busy, unmap.images,
+               unmap.left, unmap.summary);
+}
+
 void TextureCache::UnmapMemory(VAddr cpu_addr, size_t size) {
     SmallVector<ImageId, 16> deleted_images;
     ForEachImageInRegion(cpu_addr, size, [&](ImageId id, Image&) { deleted_images.push_back(id); });
+
+    // test: remember the unmap and the images it takes away
+    DbgUnmap unmap{};
+    unmap.addr = cpu_addr;
+    unmap.size = size;
+    unmap.tick = scheduler.CurrentTick();
+    unmap.frame = DebugState.GetFrameNum();
+    unmap.busy = !liverpool->IsGpuIdle();
+    unmap.images = static_cast<u32>(deleted_images.size());
+    for (u32 i = 0; i < std::min<u32>(unmap.images, 6); ++i) {
+        const Image& image = slot_images[deleted_images[i]];
+        unmap.summary += fmt::format(
+            " [{:x}+{:x} track={:x}-{:x} flags={:#x} last={} born={} mips={} fmt={}]",
+            image.info.guest_address, image.info.guest_size, image.track_addr, image.track_addr_end,
+            static_cast<u32>(image.flags), image.tick_accessed_last, image.dbg_born,
+            image.info.resources.levels, vk::to_string(image.info.pixel_format));
+    }
+
     for (const ImageId id : deleted_images) {
         // TODO: Download image data back to host.
         FreeImage(id);
     }
+
+    ForEachImageInRegion(cpu_addr, size, [&](ImageId, Image&) { ++unmap.left; });
+    {
+        std::scoped_lock lk{dbg_mutex};
+        unmap.reported = unmap.images != 0 && dbg_unmap_lines < 100;
+        if (unmap.reported) {
+            ++dbg_unmap_lines;
+        }
+        dbg_unmaps[dbg_num_unmaps++ % dbg_unmaps.size()] = unmap;
+    }
+    if (unmap.reported) {
+        DbgPrintUnmap(unmap);
+    }
+}
+
+TextureCache::DbgUnmap* TextureCache::DbgFindUnmap(VAddr addr, u64 size) {
+    const u64 count = std::min<u64>(dbg_num_unmaps, dbg_unmaps.size());
+    for (u64 i = 1; i <= count; ++i) {
+        DbgUnmap& unmap = dbg_unmaps[(dbg_num_unmaps - i) % dbg_unmaps.size()];
+        if (unmap.addr < addr + size && addr < unmap.addr + unmap.size) {
+            return &unmap;
+        }
+    }
+    return nullptr;
+}
+
+bool TextureCache::DbgLastUnmap(VAddr addr, u64 size, DbgUnmap* out) {
+    std::scoped_lock lk{dbg_mutex};
+    if (const DbgUnmap* unmap = DbgFindUnmap(addr, size)) {
+        *out = *unmap;
+        return true;
+    }
+    return false;
+}
+
+void TextureCache::DbgNoteMap(VAddr addr, u64 size) {
+    std::scoped_lock lk{dbg_mutex};
+    const u64 count = std::min<u64>(dbg_num_unmaps, dbg_unmaps.size());
+    for (u64 i = 0; i < count; ++i) {
+        DbgUnmap& unmap = dbg_unmaps[i];
+        if (unmap.addr < addr + size && addr < unmap.addr + unmap.size) {
+            unmap.remapped = true;
+        }
+    }
+}
+
+u32 TextureCache::DbgTrackedImages(VAddr addr, u64 size, VAddr* first_addr, u64* first_size) {
+    u32 count = 0;
+    ForEachImageInRegion(addr, size, [&](ImageId, Image& image) {
+        if (image.IsUntracked()) {
+            return;
+        }
+        if (count++ == 0) {
+            *first_addr = image.info.guest_address;
+            *first_size = image.info.guest_size;
+        }
+    });
+    return count;
+}
+
+void TextureCache::DbgStaleTrack(const Image& image, VAddr addr, u64 size, const char* tag) {
+    if (size == 0) {
+        return;
+    }
+    const ImageInfo& info = image.info;
+    const VAddr begin = PageManager::GetPageAddr(addr);
+    const u64 span = PageManager::GetNextPageAddr(addr + size - 1) - begin;
+    VAddr hole = 0;
+    const u64 mapped = page_manager.DbgMappedBytes(begin, span, &hole);
+    DbgUnmap unmap{};
+    bool print_unmap = false;
+    {
+        std::scoped_lock lk{dbg_mutex};
+        DbgUnmap* last = DbgFindUnmap(begin, span);
+        if (mapped == span && (!last || last->remapped)) {
+            return;
+        }
+        // At most 4 lines per image address, 300 in all.
+        if (dbg_stale_lines >= 300 || ++dbg_stale_seen[info.guest_address] > 4) {
+            return;
+        }
+        ++dbg_stale_lines;
+        if (last) {
+            print_unmap = !last->reported;
+            last->reported = true;
+            unmap = *last;
+        }
+    }
+    if (print_unmap) {
+        DbgPrintUnmap(unmap);
+    }
+
+    u32 mips_mapped = 0;
+    const u32 num_mips = std::min<u32>(info.resources.levels, MAX_MIPS);
+    for (u32 mip = 0; mip < num_mips; ++mip) {
+        const MipInfo& layout = info.mips_layout[mip];
+        if (layout.size != 0 &&
+            page_manager.DbgMappedBytes(info.guest_address + layout.offset, layout.size, nullptr) ==
+                layout.size) {
+            mips_mapped |= 1u << mip;
+        }
+    }
+    fmt::print(stderr,
+               "STALETRACK tag={} tick={} frame={} img={:x}+{:x} track={:x}+{:x} mapped={:x}/{:x} "
+               "hole={:x} unmap={:x}+{:x}@{} busy={} remapped={} born={} uid={} flags={:#x} "
+               "fmt={} type={} tile={} dim={}x{}x{} pitch={} bits={} samples={} layers={} mips={} "
+               "mipmapped={:#x} tiled={} block={} pow2={} depth={} view={}+{} minlod={} pgm={:#x} "
+               "slot={}\n",
+               tag, scheduler.CurrentTick(), DebugState.GetFrameNum(), info.guest_address,
+               info.guest_size, addr, size, mapped, span, hole, unmap.addr, unmap.size, unmap.tick,
+               unmap.busy, unmap.remapped, image.dbg_born, image.image_uid,
+               static_cast<u32>(image.flags), vk::to_string(info.pixel_format),
+               static_cast<u32>(info.type), static_cast<u32>(info.tile_mode), info.size.width,
+               info.size.height, info.size.depth, info.pitch, info.num_bits, info.num_samples,
+               info.resources.layers, info.resources.levels, mips_mapped,
+               static_cast<u32>(info.props.is_tiled), static_cast<u32>(info.props.is_block),
+               static_cast<u32>(info.props.is_pow2), static_cast<u32>(info.props.is_depth),
+               image.dbg_view_base, image.dbg_view_levels, image.dbg_min_lod, image.dbg_pgm,
+               image.dbg_slot);
 }
 
 ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested_info, BindingType binding,
@@ -591,7 +738,7 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
                         slot_images.Insert(instance, runtime, slot_image_views, image_info);
                     RegisterImage(merged_image_id);
                     RefreshImage(slot_images[merged_image_id]);
-                    TrackImage(merged_image_id);
+                    TrackImage(merged_image_id, "ResolveOverlap");
                 }
                 auto& merged_image = slot_images[merged_image_id];
                 runtime.CopyMip(&cache_image, &merged_image, mip, slice);
@@ -617,7 +764,7 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {
 
     RefreshImage(new_image);
 
-    TrackImage(new_image_id);
+    TrackImage(new_image_id, "ExpandImage");
     new_image.flags &= ~ImageFlagBits::Dirty;
     if (src_has_gpu_data) {
         runtime.CopyImage(&src_image, &new_image);
@@ -760,7 +907,8 @@ ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc) {
             download_images.emplace(image_id);
         }
     }
-    UpdateImage(image_id);
+    UpdateImage(image_id,
+                desc.type == BindingType::Storage ? "FindTexture:storage" : "FindTexture");
     return image.FindView(desc.view_info);
 }
 
@@ -801,7 +949,7 @@ ImageView& TextureCache::FindRenderTarget(ImageId image_id, const ImageDesc& des
         download_images.emplace(image_id);
     }
     image.usage.render_target = 1u;
-    UpdateImage(image_id);
+    UpdateImage(image_id, "FindRenderTarget");
 
     // Register meta data for this color buffer
     const VAddr cmask_addr = desc.info.meta_info.cmask_addr;
@@ -839,7 +987,7 @@ ImageView& TextureCache::FindDepthTarget(ImageId image_id, const ImageDesc& desc
     Image& image = slot_images[image_id];
     image.flags |= ImageFlagBits::GpuModified;
     image.usage.depth_target = 1u;
-    UpdateImage(image_id);
+    UpdateImage(image_id, "FindDepthTarget");
 
     // Register meta data for this depth buffer
     const VAddr htile_addr = desc.info.meta_info.htile_addr;
@@ -1027,6 +1175,7 @@ void TextureCache::RegisterImage(ImageId image_id) {
     ASSERT_MSG(False(image.flags & ImageFlagBits::Registered),
                "Trying to register an already registered image");
     image.flags |= ImageFlagBits::Registered;
+    image.dbg_born = scheduler.CurrentTick();
     image.memory_usage_counter = &total_used_memory;
     total_used_memory += Common::AlignUp(image.SizeBytes(), 1024);
     image_lru_cache.Insert(image, gc_tick);
@@ -1060,7 +1209,7 @@ void TextureCache::UnregisterImage(ImageId image_id) {
     });
 }
 
-void TextureCache::TrackImage(ImageId image_id) {
+void TextureCache::TrackImage(ImageId image_id, const char* dbg_tag) {
     auto& image = slot_images[image_id];
     if (False(image.flags & ImageFlagBits::Registered)) {
         return;
@@ -1073,13 +1222,16 @@ void TextureCache::TrackImage(ImageId image_id) {
 
     std::scoped_lock lk{image.mutex};
     if (image.IsUntracked()) {
+        DbgStaleTrack(image, image_begin, image.info.guest_size, dbg_tag);
         page_manager.UpdatePageWatchers(image_begin, image.info.guest_size, PageOp::Track);
     } else {
         if (image_begin < image.track_addr) {
+            DbgStaleTrack(image, image_begin, image.track_addr - image_begin, dbg_tag);
             page_manager.UpdatePageWatchers(image_begin, image.track_addr - image_begin,
                                             PageOp::Track);
         }
         if (image.track_addr_end < image_end) {
+            DbgStaleTrack(image, image.track_addr_end, image_end - image.track_addr_end, dbg_tag);
             page_manager.UpdatePageWatchers(image.track_addr_end, image_end - image.track_addr_end,
                                             PageOp::Track);
         }
