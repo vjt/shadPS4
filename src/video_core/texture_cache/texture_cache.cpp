@@ -275,6 +275,7 @@ static void DbgPrintUnmap(const TextureCache::DbgUnmap& unmap) {
 }
 
 void TextureCache::UnmapMemory(VAddr cpu_addr, size_t size) {
+    DbgWatchCtx dbg_ctx{"TexUnmap"};
     SmallVector<ImageId, 16> deleted_images;
     ForEachImageInRegion(cpu_addr, size, [&](ImageId id, Image&) { deleted_images.push_back(id); });
 
@@ -1237,6 +1238,7 @@ void TextureCache::TrackImage(ImageId image_id, const char* dbg_tag) {
     }
 
     std::scoped_lock lk{image.mutex};
+    DbgWatchScope dbg_owner{1, dbg_tag, image.info.guest_address, image.image_uid};
     if (image.IsUntracked()) {
         DbgStaleTrack(image, image_begin, image.info.guest_size, dbg_tag);
         page_manager.UpdatePageWatchers(image_begin, image.info.guest_size, PageOp::Track);
@@ -1266,6 +1268,7 @@ void TextureCache::UntrackImage(ImageId image_id) {
     }
     const auto addr = image.track_addr;
     const auto size = image.track_addr_end - image.track_addr;
+    DbgWatchScope dbg_owner{1, "UntrackImage", image.info.guest_address, image.image_uid};
     if (size != 0) {
         page_manager.UpdatePageWatchers(addr, size, PageOp::Untrack);
     }
@@ -1281,6 +1284,7 @@ void TextureCache::UntrackImageHead(ImageId image_id) {
     }
     const auto addr = page_manager.GetNextPageAddr(image_begin);
     const auto size = addr - image_begin;
+    DbgWatchScope dbg_owner{1, "UntrackHead", image.info.guest_address, image.image_uid};
     image.head_hash = HashBackingMemory(image_begin, size);
     page_manager.UpdatePageWatchers(image_begin, size, PageOp::Untrack);
 
@@ -1302,6 +1306,7 @@ void TextureCache::UntrackImageTail(ImageId image_id) {
     ASSERT(image.track_addr_end != 0);
     const auto addr = page_manager.GetPageAddr(image_end);
     const auto size = image_end - addr;
+    DbgWatchScope dbg_owner{1, "UntrackTail", image.info.guest_address, image.image_uid};
     image.tail_hash = HashBackingMemory(addr, size);
     image.track_addr_end = addr;
     if (image.track_addr == image.track_addr_end) {

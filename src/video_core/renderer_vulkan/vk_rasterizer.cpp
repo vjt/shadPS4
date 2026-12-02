@@ -20,6 +20,7 @@
 #include "video_core/texture_cache/image_view.h"
 #include "video_core/texture_cache/texture_cache.h"
 
+#include <array>
 #include <atomic>
 #include <fmt/format.h>
 #include <vulkan/vulkan_format_traits.hpp>
@@ -1378,6 +1379,7 @@ bool Rasterizer::InvalidateMemory(VAddr addr, u64 size, bool assume_locks) {
         // Not GPU mapped memory, can skip invalidation logic entirely.
         return false;
     }
+    VideoCore::DbgWatchCtx dbg_ctx{"Invalidate"};
     buffer_cache.InvalidateMemory(addr, size, assume_locks);
     texture_cache.InvalidateMemory(addr, size);
     return true;
@@ -1388,6 +1390,7 @@ bool Rasterizer::ReadMemory(VAddr addr, u64 size, bool assume_locks) {
         // Not GPU mapped memory, can skip invalidation logic entirely.
         return false;
     }
+    VideoCore::DbgWatchCtx dbg_ctx{"ReadFault"};
     buffer_cache.ReadMemory(addr, size, false, false, assume_locks);
     return true;
 }
@@ -1441,6 +1444,12 @@ void Rasterizer::MapMemory(VAddr addr, u64 size) {
                    addr, size, dbg_pages, dbg_first, dbg_watchers, images, image_addr, image_size,
                    scheduler.CurrentTick(), DebugState.GetFrameNum(), buffer_modified);
     }
+    // test: who holds them, then remember the map
+    if (dbg_pages != 0) {
+        page_manager.DbgWatchOwners(true, addr, size);
+    }
+    page_manager.DbgNoteRange(true, addr, size,
+                              std::array<u32, 4>{page_manager.DbgSeq(), 0, 0, 0});
 }
 
 void Rasterizer::RegisterMemory(VAddr addr, u64 size) {
@@ -1448,12 +1457,22 @@ void Rasterizer::RegisterMemory(VAddr addr, u64 size) {
 }
 
 void Rasterizer::UnmapMemory(VAddr addr, u64 size) {
+    // test: the order numbers of the watcher updates around each step of the unmap
+    VideoCore::DbgWatchCtx dbg_ctx{"Unmap"};
+    std::array<u32, 4> dbg_seq{};
+    dbg_seq[0] = page_manager.DbgSeq();
     buffer_cache.InvalidateMemory(addr, size);
+    dbg_seq[1] = page_manager.DbgSeq();
     liverpool->SendCommand<true>([this, addr, size] { texture_cache.UnmapMemory(addr, size); });
+    dbg_seq[2] = page_manager.DbgSeq();
     {
         std::scoped_lock lock{mapped_ranges_mutex};
         mapped_ranges -= decltype(mapped_ranges)::interval_type::right_open(addr, addr + size);
     }
+    dbg_seq[3] = page_manager.DbgSeq();
+    // test: the watchers the unmap left on the range and who holds them
+    page_manager.DbgNoteRange(false, addr, size, dbg_seq);
+    page_manager.DbgWatchOwners(false, addr, size);
 }
 
 void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool is_indexed) const {

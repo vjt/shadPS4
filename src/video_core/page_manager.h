@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <memory>
 #include "common/alignment.h"
@@ -22,6 +23,37 @@ enum class PageOp : s8 {
     None = 0,
     Track = 1,
     Untrack = -1,
+};
+
+/// test: who is changing page watchers on this thread, for WATCHOWNER.
+struct DbgWatchOwner {
+    const char* tag = "?"; ///< Function that takes or releases the watcher.
+    u64 a = 0;             ///< Image: guest address. Buffer tracker: address of the request.
+    u64 b = 0;             ///< Image: uid. Buffer tracker: size of the request.
+    u8 kind = 0;           ///< 0 other, 1 image, 2 buffer tracker.
+};
+inline thread_local DbgWatchOwner dbg_watch_owner;
+/// test: the entry point the thread is in (unmap, fault, buffer bind), for WATCHOWNER.
+inline thread_local const char* dbg_watch_ctx = "-";
+
+struct DbgWatchScope {
+    DbgWatchScope(u8 kind, const char* tag, u64 a, u64 b) : prev(dbg_watch_owner) {
+        dbg_watch_owner = DbgWatchOwner{tag, a, b, kind};
+    }
+    ~DbgWatchScope() {
+        dbg_watch_owner = prev;
+    }
+    DbgWatchOwner prev;
+};
+
+struct DbgWatchCtx {
+    explicit DbgWatchCtx(const char* ctx) : prev(dbg_watch_ctx) {
+        dbg_watch_ctx = ctx;
+    }
+    ~DbgWatchCtx() {
+        dbg_watch_ctx = prev;
+    }
+    const char* prev;
 };
 
 class PageManager {
@@ -51,6 +83,17 @@ public:
 
     /// test: pages of the range with write watchers, the first one and its count.
     u32 DbgWatchedPages(VAddr addr, u64 size, VAddr* first, u32* watchers) const;
+
+    /// test: number of the last PageManager call that changed write watchers.
+    u32 DbgSeq() const;
+
+    /// test: remembers a map or an unmap of GPU memory. seq = DbgSeq() on entry to the unmap,
+    /// after the buffer cache, after the texture cache, after the range left the mapped ranges.
+    void DbgNoteRange(bool is_map, VAddr addr, u64 size, const std::array<u32, 4>& seq) const;
+
+    /// test: WATCHOWNER, who holds the write watchers found on a range being mapped or
+    /// left on a range just unmapped.
+    void DbgWatchOwners(bool is_map, VAddr addr, u64 size) const;
 
     /// Returns page aligned address.
     static constexpr VAddr GetPageAddr(VAddr addr) {
