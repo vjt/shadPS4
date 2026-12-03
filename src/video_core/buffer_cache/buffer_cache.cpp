@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <unordered_set>
+#include <fmt/format.h>
 #include <magic_enum/magic_enum.hpp>
 #include <xxhash.h>
 
@@ -334,10 +336,19 @@ void BufferCache::SynchronizeDmaBuffers() {
         if (!IsRegionCpuModified(device_addr, size)) {
             continue;
         }
+        u64 dbg_mapped = 0;
         rasterizer.ForEachMappedRangeInRange(device_addr, size, [&](const auto& mapped) {
             const u64 mapped_size = mapped.upper() - mapped.lower();
+            dbg_mapped += mapped_size;
             SynchronizeMemory(address_space[page], mapped.lower(), mapped_size, false, false);
         });
+        // test: DMASKIP, a resident range the sync leaves out in whole or in part, once each
+        static std::unordered_set<VAddr> dbg_skipped;
+        if (dbg_mapped != size && dbg_skipped.size() < 200 &&
+            dbg_skipped.insert(device_addr).second) {
+            fmt::print(stderr, "DMASKIP range={:x}+{:x} mapped={:x}/{:x} frame={}\n", device_addr,
+                       size, dbg_mapped, size, DebugState.GetFrameNum());
+        }
     }
 }
 
