@@ -247,6 +247,7 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
                               u32 max_count, VAddr count_address, u16 vertex_sgpr_offset,
                               u16 instance_sgpr_offset) {
     RENDERER_TRACE;
+    VideoCore::DbgWatchCtx dbg_ctx{"DrawIndirect"};
 
     FlushPeriodically();
     scheduler.PopPendingOperations();
@@ -364,6 +365,7 @@ void Rasterizer::DispatchDirect() {
 
 void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
     RENDERER_TRACE;
+    VideoCore::DbgWatchCtx dbg_ctx{"DispatchIndirect"};
 
     FlushPeriodically();
     scheduler.PopPendingOperations();
@@ -471,6 +473,7 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
 
 void Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline) {
     Common::RecursiveSharedLock lock{mapped_ranges_mutex};
+    VideoCore::DbgWatchCtx dbg_ctx{"BindVertexBuffers"};
     const auto& regs = liverpool->regs;
     VertexInputs<vk::VertexInputAttributeDescription2EXT> attributes;
     VertexInputs<vk::VertexInputBindingDescription2EXT> bindings;
@@ -573,6 +576,7 @@ void Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline) {
 }
 
 void Rasterizer::BindIndexBuffer(u32 index_offset, bool is_indirect) {
+    VideoCore::DbgWatchCtx dbg_ctx{"BindIndexBuffer"};
     const auto& regs = liverpool->regs;
 
     // Figure out index type and size.
@@ -792,6 +796,7 @@ bool Rasterizer::IsComputeImageClear(const Pipeline* pipeline) {
 void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Bindings& binding,
                              Shader::PushData& push_data) {
     Common::RecursiveSharedLock lock{mapped_ranges_mutex};
+    VideoCore::DbgWatchCtx dbg_ctx{"BindBuffers"};
     const u64 alignment = instance.StorageMinAlignment();
     for (const auto& desc : stage.buffers) {
         const auto src_access =
@@ -1313,6 +1318,7 @@ void Rasterizer::DepthStencilCopy(bool is_depth, bool is_stencil) {
 }
 
 void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds) {
+    VideoCore::DbgWatchCtx dbg_ctx{"FillBuffer"};
     ASSERT_MSG(address % 4 == 0 && num_bytes % 4 == 0,
                "FillBuffer address and size must be a multiple of 4 bytes");
     if (!is_gds) {
@@ -1334,6 +1340,7 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
 }
 
 void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, bool src_gds) {
+    VideoCore::DbgWatchCtx dbg_ctx{"CopyBuffer"};
     if (!dst_gds && !buffer_cache.IsRegionGpuModified(dst, num_bytes)) {
         if (!src_gds && !buffer_cache.IsRegionGpuModified(src, num_bytes) &&
             !texture_cache.FindImageFromRange(src, num_bytes)) {
@@ -1457,11 +1464,14 @@ void Rasterizer::RegisterMemory(VAddr addr, u64 size) {
 }
 
 void Rasterizer::UnmapMemory(VAddr addr, u64 size) {
-    // test: the order numbers of the watcher updates around each step of the unmap
+    // test: the order numbers of the watcher updates around each step of the unmap, the order
+    // of the unmap among the GPU submits
     std::array<u32, 4> dbg_seq{};
     dbg_seq[0] = page_manager.DbgSeq();
+    const u64 dbg_order = ++VideoCore::dbg_watch_order;
+    const s32 dbg_thread = page_manager.DbgThreadId();
     // On the GPU thread, so that nothing tracks the range again before it leaves mapped_ranges.
-    liverpool->SendCommand<true>([this, addr, size, &dbg_seq] {
+    liverpool->SendCommand<true>([this, addr, size, &dbg_seq, dbg_order, dbg_thread] {
         VideoCore::DbgWatchCtx dbg_ctx{"Unmap"};
         buffer_cache.InvalidateMemory(addr, size, true);
         dbg_seq[1] = page_manager.DbgSeq();
@@ -1472,9 +1482,9 @@ void Rasterizer::UnmapMemory(VAddr addr, u64 size) {
             mapped_ranges -= decltype(mapped_ranges)::interval_type::right_open(addr, addr + size);
         }
         dbg_seq[3] = page_manager.DbgSeq();
+        page_manager.DbgNoteRange(false, addr, size, dbg_seq, dbg_order, dbg_thread);
     });
     // test: the watchers the unmap left on the range and who holds them
-    page_manager.DbgNoteRange(false, addr, size, dbg_seq);
     page_manager.DbgWatchOwners(false, addr, size);
 }
 

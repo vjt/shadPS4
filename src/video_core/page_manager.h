@@ -4,6 +4,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <memory>
 #include "common/alignment.h"
@@ -35,6 +36,11 @@ struct DbgWatchOwner {
 inline thread_local DbgWatchOwner dbg_watch_owner;
 /// test: the entry point the thread is in (unmap, fault, buffer bind), for WATCHOWNER.
 inline thread_local const char* dbg_watch_ctx = "-";
+
+/// test: order of the GPU submits and of the unmaps as the guest makes them, and the submit
+/// the GPU thread is running (0 = none).
+inline std::atomic<u64> dbg_watch_order{0};
+inline thread_local u64 dbg_watch_submit = 0;
 
 struct DbgWatchScope {
     DbgWatchScope(u8 kind, const char* tag, u64 a, u64 b) : prev(dbg_watch_owner) {
@@ -89,7 +95,12 @@ public:
 
     /// test: remembers a map or an unmap of GPU memory. seq = DbgSeq() on entry to the unmap,
     /// after the buffer cache, after the texture cache, after the range left the mapped ranges.
-    void DbgNoteRange(bool is_map, VAddr addr, u64 size, const std::array<u32, 4>& seq) const;
+    /// order = its dbg_watch_order, thread = DbgThreadId() of its caller (-1 = this thread).
+    void DbgNoteRange(bool is_map, VAddr addr, u64 size, const std::array<u32, 4>& seq,
+                      u64 order = 0, s32 thread = -1) const;
+
+    /// test: number of the calling thread in the WATCHOWNER and STALETRACK lines.
+    u8 DbgThreadId() const;
 
     /// test: WATCHOWNER, who holds the write watchers found on a range being mapped or
     /// left on a range just unmapped.

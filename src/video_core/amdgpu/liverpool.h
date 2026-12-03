@@ -175,6 +175,7 @@ private:
                 }
             }
             void return_void() {}
+            u64 dbg_order{}; // test: dbg_watch_order of the submit
             struct empty {};
             std::suspend_always yield_value(empty&&) {
                 return {};

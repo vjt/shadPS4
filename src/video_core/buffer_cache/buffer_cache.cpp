@@ -218,7 +218,8 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
     const bool is_written = True(flags & ObtainBufferFlags::IsWritten);
     const bool is_texel_buffer = True(flags & ObtainBufferFlags::IsTexelBuffer);
     const bool skip_stream_buffer = True(flags & ObtainBufferFlags::IgnoreStreamBuffer);
-    DbgWatchCtx dbg_ctx{"ObtainBuffer"};
+    // test: the caller's name, if it gave one
+    DbgWatchCtx dbg_ctx{dbg_watch_ctx[0] == '-' ? "ObtainBuffer" : dbg_watch_ctx};
     // For read-only buffers use device local stream buffer to reduce renderpass breaks.
     if (!is_written && !skip_stream_buffer && size <= STREAM_THRESHOLD &&
         !IsRegionGpuModified(device_addr, size)) {
@@ -242,6 +243,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
 }
 
 std::pair<const Buffer*, u64> BufferCache::ObtainBufferForImage(VAddr device_addr, u32 size) {
+    DbgWatchCtx dbg_ctx{"ObtainBufferForImage"};
     if (IsRegionGpuModified(device_addr, size)) {
         return ObtainBuffer(device_addr, size);
     }
@@ -267,6 +269,7 @@ void BufferCache::MarkRegionAsGpuModified(VAddr addr, size_t size) {
 }
 
 void BufferCache::ReadEdgeImagePages(const Image& image) {
+    DbgWatchCtx dbg_ctx{"ReadEdgeImagePages"};
     // May happen that after downloading the image and invalidating region,
     // that there were GPU modified ranges that are lost due to CPU reuploading.
     // This doesn't change tracker state and it is spected to call DownloadImageMemory after this.

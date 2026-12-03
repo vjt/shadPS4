@@ -14,6 +14,7 @@ static constexpr u64 COPY_SHADER_HASH = 0xfefebf9f;
 
 static bool ExecuteCopyShaderHLE(const Shader::Info& info, const AmdGpu::ComputeProgram& cs_program,
                                  Rasterizer& rasterizer) {
+    VideoCore::DbgWatchCtx dbg_ctx{"CopyShaderHLE"};
     auto& runtime = rasterizer.GetRuntime();
     auto& buffer_cache = rasterizer.GetBufferCache();
 

@@ -122,6 +122,7 @@ struct PageManager::Impl {
         VAddr addr;
         u64 size;
         std::array<u32, 4> seq;
+        u64 order; // dbg_watch_order of an unmap
         u32 tick;
         u32 frame;
         u8 thread;
@@ -182,8 +183,9 @@ struct PageManager::Impl {
         return mapped;
     }
 
-    // test: the buffer tracker protecting pages outside the GPU mapped ranges
-    void DbgBufferTrack(VAddr addr, u64 size, u64 pages) {
+    // test: the buffer tracker protecting pages outside the GPU mapped ranges, who asked for
+    // it and the last unmap of the first of those pages
+    void DbgBufferTrack(VAddr addr, u64 size, u64 pages, const DbgEvent& ev) {
         static std::atomic<u32> lines{0};
         if (lines >= 200 || rasterizer->IsMapped(addr, size)) {
             return;
@@ -193,11 +195,27 @@ struct PageManager::Impl {
         const u64 mapped = DbgMappedBytes(addr, size, &hole);
         VideoCore::TextureCache::DbgUnmap unmap{};
         rasterizer->GetTextureCache().DbgLastUnmap(addr, size, &unmap);
+        const DbgWatchOwner owner = dbg_watch_owner;
+        DbgRangeOp last_unmap{};
+        DbgLastRangeOp(false, hole, &last_unmap);
+        // queued=before: the submit the GPU thread is running was made before that unmap
+        const u64 submit = dbg_watch_submit;
+        const char* queued = "?";
+        if (submit != 0 && last_unmap.order != 0) {
+            queued = submit < last_unmap.order ? "before" : "after";
+        }
         fmt::print(stderr,
                    "STALETRACK tag=buffer track={:x}+{:x} pages={} mapped={:x}/{:x} hole={:x} "
-                   "unmap={:x}+{:x}@{} remapped={}\n",
+                   "unmap={:x}+{:x}@{} remapped={} fn={} ctx={} thr={}#{} req={:x}+{:x} seq={} "
+                   "tick={} frame={} when={} uwin={}/{}/{}/{} utick={} uframe={} uthr={}#{} "
+                   "sub={} usub={} queued={}\n",
                    addr, size, pages, mapped, size, hole, unmap.addr, unmap.size, unmap.tick,
-                   unmap.remapped);
+                   unmap.remapped, DbgName(ev.tag), DbgName(ev.ctx), DbgThreadName(ev.thread),
+                   static_cast<u32>(ev.thread), owner.a, owner.b, ev.seq, ev.tick, ev.frame,
+                   DbgWhen(ev.seq, last_unmap), last_unmap.seq[0], last_unmap.seq[1],
+                   last_unmap.seq[2], last_unmap.seq[3], last_unmap.tick, last_unmap.frame,
+                   DbgThreadName(last_unmap.thread), static_cast<u32>(last_unmap.thread), submit,
+                   last_unmap.order, queued);
     }
 
     // test: number of a tag, by the address of its literal
@@ -290,14 +308,16 @@ struct PageManager::Impl {
         log->events[log->num++ % log->events.size()] = ev;
     }
 
-    void DbgNoteRange(bool is_map, VAddr addr, u64 size, const std::array<u32, 4>& seq) {
+    void DbgNoteRange(bool is_map, VAddr addr, u64 size, const std::array<u32, 4>& seq, u64 order,
+                      s32 thread) {
         DbgRangeOp op{};
         op.addr = addr;
         op.size = size;
         op.seq = seq;
+        op.order = order;
         op.tick = static_cast<u32>(rasterizer->GetScheduler().CurrentTick());
         op.frame = DebugState.GetFrameNum();
-        op.thread = DbgThread();
+        op.thread = thread < 0 ? DbgThread() : static_cast<u8>(thread);
         op.is_map = is_map;
         std::scoped_lock lk{dbg_ops_mutex};
         dbg_ops[dbg_num_ops++ % dbg_ops.size()] = op;
@@ -684,7 +704,7 @@ struct PageManager::Impl {
 
         if (dbg_pages != 0) {
             DbgBufferTrack(dbg_first << PM_PAGE_BITS, (dbg_last - dbg_first + 1) << PM_PAGE_BITS,
-                           dbg_pages);
+                           dbg_pages, dbg_ev);
         }
     }
 
@@ -935,9 +955,13 @@ u32 PageManager::DbgSeq() const {
     return impl->dbg_seq.load();
 }
 
-void PageManager::DbgNoteRange(bool is_map, VAddr addr, u64 size,
-                               const std::array<u32, 4>& seq) const {
-    impl->DbgNoteRange(is_map, addr, size, seq);
+void PageManager::DbgNoteRange(bool is_map, VAddr addr, u64 size, const std::array<u32, 4>& seq,
+                               u64 order, s32 thread) const {
+    impl->DbgNoteRange(is_map, addr, size, seq, order, thread);
+}
+
+u8 PageManager::DbgThreadId() const {
+    return impl->DbgThread();
 }
 
 void PageManager::DbgWatchOwners(bool is_map, VAddr addr, u64 size) const {

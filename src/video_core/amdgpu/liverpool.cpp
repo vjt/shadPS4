@@ -96,7 +96,9 @@ void Liverpool::ProcessCeQueue() {
         }
         task = ce_submits.front();
     }
+    VideoCore::dbg_watch_submit = task.promise().dbg_order;
     task.resume();
+    VideoCore::dbg_watch_submit = 0;
     if (task.done()) {
         task.destroy();
         std::scoped_lock lock{queue.m_access};
@@ -117,7 +119,11 @@ void Liverpool::ProcessCommands() {
             command_queue.pop();
             --num_commands;
         }
+        // test: a command is not the work of the submit it runs inside
+        const u64 dbg_submit = VideoCore::dbg_watch_submit;
+        VideoCore::dbg_watch_submit = 0;
         callback();
+        VideoCore::dbg_watch_submit = dbg_submit;
     }
 }
 
@@ -158,7 +164,9 @@ void Liverpool::Process(std::stop_token stoken) {
                 }
                 task = queue.submits.front();
             }
+            VideoCore::dbg_watch_submit = task.promise().dbg_order;
             task.resume();
+            VideoCore::dbg_watch_submit = 0;
 
             if (task.done()) {
                 task.destroy();
@@ -1304,10 +1312,14 @@ void Liverpool::SubmitGfx(std::span<const u32> dcb, std::span<const u32> ccb) {
     }
 
     auto task = ProcessGraphics(dcb);
+    // test: the order of the submit among the unmaps
+    const u64 dbg_order = ++VideoCore::dbg_watch_order;
+    task.handle.promise().dbg_order = dbg_order;
     {
         std::scoped_lock lock{submit_mutex, queue.m_access};
         if (!ccb.empty()) {
             ce_submits.emplace(ProcessCeUpdate(ccb).handle);
+            ce_submits.back().promise().dbg_order = dbg_order;
             ++num_submits;
         }
         queue.submits.emplace(task.handle);
@@ -1322,6 +1334,7 @@ void Liverpool::SubmitAsc(u32 gnm_vqid, std::span<const u32> acb) {
 
     const auto vqid = gnm_vqid - 1;
     const auto& task = ProcessCompute(acb, vqid);
+    task.handle.promise().dbg_order = ++VideoCore::dbg_watch_order;
     {
         std::scoped_lock lock{queue.m_access};
         queue.submits.emplace(task.handle);
