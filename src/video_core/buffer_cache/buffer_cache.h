@@ -25,7 +25,6 @@ class MemoryManager;
 
 namespace Vulkan {
 class GraphicsPipeline;
-class Rasterizer;
 struct SubmitInfo;
 class Runtime;
 class StagingBufferPool;
@@ -57,9 +56,8 @@ class BufferCache {
 
 public:
     explicit BufferCache(const Vulkan::Instance& instance, Vulkan::Scheduler& scheduler,
-                         Vulkan::Runtime& runtime, Vulkan::Rasterizer& rasterizer,
-                         AmdGpu::Liverpool* liverpool, TextureCache& texture_cache,
-                         PageManager& tracker);
+                         Vulkan::Runtime& runtime, AmdGpu::Liverpool* liverpool,
+                         TextureCache& texture_cache, PageManager& tracker);
     ~BufferCache();
 
     /// Returns a pointer to GDS device local buffer.
@@ -156,7 +154,6 @@ private:
     const Vulkan::Instance& instance;
     Vulkan::Scheduler& scheduler;
     Vulkan::Runtime& runtime;
-    Vulkan::Rasterizer& rasterizer;
     Vulkan::StagingBufferPool& staging_pool;
     AmdGpu::Liverpool* liverpool;
     Core::MemoryManager* memory;
