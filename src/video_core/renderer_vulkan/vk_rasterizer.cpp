@@ -10,6 +10,7 @@
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/buffer_cache/buffer_cache.h"
+#include "video_core/buffer_cache/holes_diag.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
@@ -506,6 +507,10 @@ void Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline) {
         const u64 mapped_size = buffer.base_address != 0
                                     ? MappedSize(buffer.base_address, buffer.GetSize(), &flags)
                                     : 0;
+        if (buffer.base_address != 0 && HolesDiag::last.clamped) {
+            HolesDiag::Sharp(1, 0, buffer.stride, 3, buffer.stride, buffer.num_records, false,
+                             buffer.base_address);
+        }
         if (mapped_size != 0) {
             ranges.emplace_back(buffer.base_address, buffer.base_address + mapped_size, flags);
         }
@@ -591,6 +596,9 @@ void Rasterizer::BindIndexBuffer(u32 index_offset, bool is_indirect) {
     VideoCore::ObtainBufferFlags flags{};
     const u64 mapped_size =
         base_address != 0 ? MappedSize(index_address, requested_size, &flags) : 0;
+    if (base_address != 0 && HolesDiag::last.clamped) {
+        HolesDiag::Sharp(2, 0, index_size, 3, index_size, num_indices, false, index_address);
+    }
     u32 index_buffer_size = static_cast<u32>(Common::AlignDown(mapped_size, index_size));
     vk::Buffer index_buffer{};
     u64 buffer_offset{};
@@ -864,6 +872,11 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
             u64 size = vsharp.base_address != 0
                            ? MappedSize(vsharp.base_address, vsharp.GetSize(), &flags)
                            : 0;
+            if (vsharp.base_address != 0 && HolesDiag::last.clamped) {
+                HolesDiag::Sharp(0, stage.pgm_hash, binding.buffer, u32(stage.sw_stage),
+                                 vsharp.stride, vsharp.num_records, desc.is_written,
+                                 vsharp.base_address);
+            }
             if (size == 0) {
                 buffer_infos.emplace_back(VK_NULL_HANDLE, 0, VK_WHOLE_SIZE);
             } else {
@@ -1409,6 +1422,7 @@ bool Rasterizer::IsMapped(VAddr addr, u64 size) {
 }
 
 u64 Rasterizer::MappedSize(VAddr addr, u64 size, VideoCore::ObtainBufferFlags* flags) {
+    HolesDiag::last = {};
     Common::RecursiveSharedLock lock{mapped_ranges_mutex};
     const auto it = mapped_ranges.find(addr);
     if (it == mapped_ranges.end()) {
@@ -1416,12 +1430,25 @@ u64 Rasterizer::MappedSize(VAddr addr, u64 size, VideoCore::ObtainBufferFlags* f
     }
     VAddr end = it->upper();
     if (end - addr < size) {
+        // Diag: what every mode would bind, and the addresses past the first hole.
+        const auto all = decltype(mapped_ranges)::interval_type::right_open(addr, addr + size);
+        const VAddr all_end = std::prev(mapped_ranges.upper_bound(all))->upper();
+        HolesDiag::last.clamped = true;
+        HolesDiag::last.first = end - addr;
+        HolesDiag::last.all = std::min<u64>(size, all_end - addr);
+        if (all_end != end) {
+            HolesDiag::AddRest(end, all_end - end);
+        }
+        const auto mode = HolesDiag::GetMode();
         // Unmapped pages of a PRT aperture read zero, so the buffer goes on past them.
         const auto aperture = std::ranges::find_if(prt_apertures, [end](const auto& area) {
             return area.first <= end && end < area.second;
         });
-        if (aperture != prt_apertures.end()) {
-            const VAddr limit = std::min<VAddr>(addr + size, aperture->second);
+        if (mode == HolesDiag::ModeAll ||
+            (mode == HolesDiag::ModePrt && aperture != prt_apertures.end())) {
+            const VAddr limit = mode == HolesDiag::ModeAll
+                                    ? addr + size
+                                    : std::min<VAddr>(addr + size, aperture->second);
             const auto range = decltype(mapped_ranges)::interval_type::right_open(addr, limit);
             const VAddr last_end = std::prev(mapped_ranges.upper_bound(range))->upper();
             if (flags && last_end != end) {
@@ -1429,6 +1456,7 @@ u64 Rasterizer::MappedSize(VAddr addr, u64 size, VideoCore::ObtainBufferFlags* f
             }
             end = last_end;
         }
+        HolesDiag::last.bound = std::min<u64>(size, end - addr);
     }
     return std::min<u64>(size, end - addr);
 }

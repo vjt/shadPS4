@@ -14,6 +14,7 @@
 #include "core/emulator_settings.h"
 #include "core/memory/kernel.h"
 #include "core/signals.h"
+#include "video_core/buffer_cache/holes_diag.h"
 #include "video_core/page_manager.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 
@@ -109,6 +110,7 @@ struct PageManager::Impl {
 
     void ProtectMapped(VAddr address, size_t size, Core::MemoryPermission perms) {
         rasterizer->ForEachMappedRangeInRange(address, size, [&](const auto& range) {
+            ++HolesDiag::g.protects;
             Protect(range.lower(), range.upper() - range.lower(), perms);
         });
     }
@@ -402,6 +404,7 @@ public:
             // Notify rasterizer about the fault.
             const VAddr addr = msg.arg.pagefault.address;
             const auto ptid = msg.arg.pagefault.feat.ptid;
+            HolesDiag::Fault(addr);
             rasterizer->InvalidateMemory(addr, 1,
                                          ptid == rasterizer->GetGpuCommandProcessorThreadId());
 
@@ -443,7 +446,11 @@ struct SignalImpl : public PageManager::Impl {
         const auto is_gpu_thread =
             std::this_thread::get_id() == rasterizer->GetGpuCommandProcessorThread();
         if (Common::IsWriteError(context)) {
-            return rasterizer->InvalidateMemory(addr, size, is_gpu_thread);
+            const bool tracked = rasterizer->InvalidateMemory(addr, size, is_gpu_thread);
+            if (tracked) {
+                HolesDiag::Fault(addr);
+            }
+            return tracked;
         } else {
             return rasterizer->ReadMemory(addr, size, is_gpu_thread);
         }

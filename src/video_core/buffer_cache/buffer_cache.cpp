@@ -11,6 +11,7 @@
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/buffer_cache/buffer_cache.h"
+#include "video_core/buffer_cache/holes_diag.h"
 #include "video_core/buffer_cache/memory_tracker.h"
 #include "video_core/buffer_cache/region_definitions.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
@@ -117,6 +118,8 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
 BufferCache::~BufferCache() = default;
 
 void BufferCache::TickFrame() {
+    ++HolesDiag::g.submits;
+    HolesDiag::Dump();
     if (std::exchange(fault_process_pending, false)) {
         fault_manager->ProcessFaultBuffer();
     }
@@ -225,6 +228,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
         const auto [data, offset] = stream_buffer.Map(size, instance.UniformMinAlignment());
         memory->CopySparseMemory(device_addr, data, size);
         stream_buffer.Commit();
+        ++HolesDiag::g.stream;
         return {&stream_buffer, offset};
     }
     const u64 first_block = device_addr >> block_shift;
@@ -233,11 +237,17 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
     if (True(flags & ObtainBufferFlags::HasHoles)) {
         // Unmapped pages stay non-resident and untracked.
         flags = (flags ^ ObtainBufferFlags::HasHoles) | ObtainBufferFlags::IgnoreStreamBuffer;
+        ++HolesDiag::g.hole_obtains;
         rasterizer.ForEachMappedRangeInRange(device_addr, size, [&](const auto& mapped) {
+            ++HolesDiag::g.hole_runs;
+            HolesDiag::ctx =
+                mapped.lower() == device_addr ? HolesDiag::HoleFirst : HolesDiag::HoleRest;
             (void)ObtainBuffer(mapped.lower(), mapped.upper() - mapped.lower(), flags);
         });
+        HolesDiag::ctx = HolesDiag::Plain;
         return {arena, arena->Offset(device_addr)};
     }
+    ++HolesDiag::g.obtains;
     EnsureResident(arena, first_block, last_block);
     if (is_written) {
         texture_cache.MarkAsMaybeGpuDirty(device_addr, size);
@@ -408,6 +418,7 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
     if (bind_ranges.Empty()) {
         return;
     }
+    HolesDiag::g.resident_bytes[HolesDiag::ctx] += u64(resident_blocks) << block_shift;
 
     const bool has_bda = instance.IsBufferDeviceAddressSupported();
     const vk::MemoryAllocateFlagsInfo alloc_flags = {
@@ -472,6 +483,8 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 
         total_size_bytes += size;
     });
     if (!copies.empty()) {
+        HolesDiag::g.upload_bytes[HolesDiag::ctx] += total_size_bytes;
+        HolesDiag::g.upload_ranges[HolesDiag::ctx] += copies.size();
         const auto staging = staging_pool.Request(total_size_bytes, MemoryType::HostUncached);
         for (auto& copy : copies) {
             memory->CopySparseMemory(copy.dstOffset, staging.mapped + copy.srcOffset, copy.size);
