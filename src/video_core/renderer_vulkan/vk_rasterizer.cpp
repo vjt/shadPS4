@@ -1409,15 +1409,13 @@ bool Rasterizer::IsMapped(VAddr addr, u64 size) {
 }
 
 u64 Rasterizer::MappedSize(VAddr addr, u64 size, VideoCore::ObtainBufferFlags* flags) {
-    static constexpr u64 MinSizeToClamp = 1_GB;
     Common::RecursiveSharedLock lock{mapped_ranges_mutex};
     const auto it = mapped_ranges.find(addr);
     if (it == mapped_ranges.end()) {
         return 0;
     }
     VAddr end = it->upper();
-    if (end - addr < size && size < MinSizeToClamp) {
-        // A smaller buffer goes on past its unmapped holes, up to its last mapped address.
+    if (end - addr < size) {
         const auto range = decltype(mapped_ranges)::interval_type::right_open(addr, addr + size);
         const VAddr last_end = std::prev(mapped_ranges.upper_bound(range))->upper();
         if (flags && last_end != end) {
