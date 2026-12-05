@@ -10,6 +10,7 @@
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/buffer_cache/buffer_cache.h"
+#include "video_core/diag_wall.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
@@ -20,6 +21,10 @@
 #include "video_core/texture_cache/image_view.h"
 #include "video_core/texture_cache/texture_cache.h"
 
+#include <algorithm>
+#include <atomic>
+#include <mutex>
+#include <vector>
 #include <vulkan/vulkan_format_traits.hpp>
 
 namespace Vulkan {
@@ -418,11 +423,62 @@ void Rasterizer::Finish() {
     scheduler.Finish();
 }
 
+// test: the DIAGWALL counters, every 10 seconds
+static bool DbgSummary() {
+    static u64 last = 0;
+    const u64 now = DiagWall::Ms();
+    if (now - last < 10000) {
+        return false;
+    }
+    last = now;
+    const auto& c = DiagWall::counters;
+    DiagWall::Print("SUM maps={} bytes={:x} again={} mapimg={} imgs={} tracked={} clean={} "
+                    "mapw={} wpages={} unmaps={} ubytes={:x} uimgs={} uwleft={} "
+                    "track_unmapped={} btrack_unmapped={} heal={} heal_gpu={} staleimg={} "
+                    "invskip={} wfault={} wfault_gpu={} rfault={} dmem_alias={} dmem_again={}",
+                    c.maps.load(), c.map_bytes.load(), c.maps_again.load(), c.maps_images.load(),
+                    c.images_at_map.load(), c.tracked_at_map.load(), c.clean_at_map.load(),
+                    c.maps_watched.load(), c.pages_at_map.load(), c.unmaps.load(),
+                    c.unmap_bytes.load(), c.unmap_images.load(), c.unmap_pages_left.load(),
+                    c.tracks_unmapped.load(), c.buffer_unmapped.load(), c.heals.load(),
+                    c.heals_gpu.load(), c.stale_images.load(), c.invalidate_skips.load(),
+                    c.write_faults.load(), c.write_faults_gpu.load(), c.read_faults.load(),
+                    c.dmem_alias.load(), c.dmem_again.load());
+    return true;
+}
+
+// test: the 512 KB windows that the CPU reads back from the GPU, each once
+static void DbgReadFault(VAddr addr) {
+    static std::mutex mutex;
+    static std::vector<VAddr> windows;
+    const VAddr window = addr & ~VAddr{0x7ffff};
+    std::scoped_lock lock{mutex};
+    if (windows.size() >= 80 || std::ranges::find(windows, window) != windows.end()) {
+        return;
+    }
+    windows.push_back(window);
+    DiagWall::Print("READ window={:x} addr={:x}", window, addr);
+}
+
 void Rasterizer::OnSubmit() {
     buffer_cache.TickFrame();
     texture_cache.ProcessDownloadImages(true);
     texture_cache.RunGarbageCollector();
     runtime.TickFrame();
+    if (DbgSummary()) {
+        // test: the pages that are watched and still writable
+        const u64 begin = DiagWall::Ms();
+        const auto audit = page_manager.DbgAuditProtection();
+        const u32 images =
+            audit.writable != 0 ? texture_cache.DbgTrackedAt(audit.first, true) : 0;
+        DiagWall::Print("AUDIT watched={} writable={} first={:x} w={} imgs={} bufmod={} last={:x} "
+                        "vmas={} ms={}",
+                        audit.watched, audit.writable, audit.first, audit.first_write, images,
+                        audit.writable != 0 &&
+                            buffer_cache.IsRegionCpuModified(
+                                audit.first, VideoCore::PageManager::GetPageSize()),
+                        audit.last, audit.vmas, DiagWall::Ms() - begin);
+    }
 }
 
 void Rasterizer::OnFence() {
@@ -964,6 +1020,12 @@ void Rasterizer::PrepareTextures(const Shader::Info& stage, Shader::Backend::Bin
 
             image_id = texture_cache.FindImage(desc);
             auto* image = &texture_cache.GetImage(image_id);
+            // test: who looked the image up
+            image->dbg_pgm = stage.pgm_hash;
+            image->dbg_slot = image_idx;
+            image->dbg_base_level = tsharp.base_level;
+            image->dbg_last_level = tsharp.last_level;
+            image->dbg_min_lod = tsharp.min_lod;
             if (auto depth_image_id = texture_cache.GetAssociatedDepth(*image)) {
                 // If this image has an associated depth image, it's a stencil attachment.
                 // Redirect the access to the actual depth-stencil buffer.
@@ -1368,10 +1430,46 @@ u32 Rasterizer::ReadDataFromGds(u32 gds_offset) {
 bool Rasterizer::InvalidateMemory(VAddr addr, u64 size, bool assume_locks) {
     if (!IsMapped(addr, size)) {
         // Not GPU mapped memory, can skip invalidation logic entirely.
+        // test: a range larger than a fault that is GPU mapped in part is dropped whole
+        if (size > 8) {
+            VAddr hole = 0;
+            const u64 mapped = page_manager.DbgMappedBytes(addr, size, &hole);
+            if (mapped != 0) {
+                ++DiagWall::counters.invalidate_skips;
+                static std::atomic<u32> lines{0};
+                if (DiagWall::Allow(lines, 60)) {
+                    const auto watch = page_manager.DbgWatchers(addr, size);
+                    DiagWall::Print("INVSKIP range={:x}+{:x} mapped={:x} hole={:x} wpages={}", addr,
+                                    size, mapped, hole, watch.write_pages);
+                }
+            }
+        }
         return false;
     }
+    // test: whether the buffer cache holds the written pages as modified from the GPU
+    const bool gpu_modified = buffer_cache.IsRegionGpuModified(addr, size);
+    if (size <= VideoCore::PageManager::GetPageSize()) {
+        ++DiagWall::counters.write_faults;
+        if (gpu_modified) {
+            ++DiagWall::counters.write_faults_gpu;
+        }
+    }
+    texture_cache.DbgSetFaultGpu(gpu_modified);
     buffer_cache.InvalidateMemory(addr, size, assume_locks);
     texture_cache.InvalidateMemory(addr, size);
+    // test: the same write faulting again and again = a watcher that nothing owns
+    static thread_local VAddr last_addr = 0;
+    static thread_local u32 repeats = 0;
+    repeats = addr == last_addr ? repeats + 1 : 0;
+    last_addr = addr;
+    if (repeats == 64) {
+        static std::atomic<u32> lines{0};
+        if (DiagWall::Allow(lines, 20)) {
+            const auto watch = page_manager.DbgWatchers(addr, size);
+            DiagWall::Print("LOOP addr={:x} w={} rpages={} bufmod={}", addr, watch.first_write,
+                            watch.read_pages, buffer_cache.IsRegionCpuModified(addr, size));
+        }
+    }
     return true;
 }
 
@@ -1380,6 +1478,8 @@ bool Rasterizer::ReadMemory(VAddr addr, u64 size, bool assume_locks) {
         // Not GPU mapped memory, can skip invalidation logic entirely.
         return false;
     }
+    ++DiagWall::counters.read_faults;
+    DbgReadFault(addr);
     buffer_cache.ReadMemory(addr, size, false, false, assume_locks);
     return true;
 }
@@ -1408,11 +1508,15 @@ u64 Rasterizer::MappedSize(VAddr addr, u64 size) {
     return std::min<u64>(size, it->upper() - addr);
 }
 
-void Rasterizer::MapMemory(VAddr addr, u64 size) {
+void Rasterizer::MapMemory(VAddr addr, u64 size, const char* src) {
+    // test: the images and the watchers on the range before it is GPU mapped
+    texture_cache.DbgBeforeMap(addr, size, src);
     {
         std::scoped_lock lock{mapped_ranges_mutex};
         mapped_ranges += decltype(mapped_ranges)::interval_type::right_open(addr, addr + size);
     }
+    // test: what SHADPS4_DIAGWALL asks for
+    texture_cache.DbgAfterMap(addr, size);
 }
 
 void Rasterizer::RegisterMemory(VAddr addr, u64 size) {
@@ -1423,9 +1527,27 @@ void Rasterizer::UnmapMemory(VAddr addr, u64 size) {
     // On the GPU thread, so that nothing tracks the range again before it leaves mapped_ranges.
     liverpool->SendCommand<true>([this, addr, size] {
         buffer_cache.InvalidateMemory(addr, size, true);
-        texture_cache.UnmapMemory(addr, size);
-        std::scoped_lock lock{mapped_ranges_mutex};
-        mapped_ranges -= decltype(mapped_ranges)::interval_type::right_open(addr, addr + size);
+        const u32 images = texture_cache.UnmapMemory(addr, size);
+        {
+            std::scoped_lock lock{mapped_ranges_mutex};
+            mapped_ranges -= decltype(mapped_ranges)::interval_type::right_open(addr, addr + size);
+        }
+        // test: what the unmap frees and what it leaves on the range
+        auto& counters = DiagWall::counters;
+        const auto watch = page_manager.DbgWatchers(addr, size);
+        ++counters.unmaps;
+        counters.unmap_bytes += size;
+        counters.unmap_images += images;
+        counters.unmap_pages_left += watch.write_pages;
+        static std::atomic<u32> lines{0};
+        if ((images != 0 || watch.write_pages != 0 || watch.read_pages != 0) &&
+            DiagWall::Allow(lines, 300)) {
+            DiagWall::Print("UNMAP range={:x}+{:x} imgs={} wpages={} wmax={} rpages={} "
+                            "first={:x} w={} bufgpu={}",
+                            addr, size, images, watch.write_pages, watch.max_write,
+                            watch.read_pages, watch.first, watch.first_write,
+                            buffer_cache.IsRegionGpuModified(addr, size));
+        }
     });
 }
 

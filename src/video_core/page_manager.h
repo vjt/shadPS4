@@ -46,6 +46,37 @@ public:
                                      const RegionBits& write_mask, const RegionBits& read_mask,
                                      PageOp write_op, PageOp read_op) const;
 
+    /// test: bytes of the range inside the GPU mapped ranges, first address outside them.
+    u64 DbgMappedBytes(VAddr addr, u64 size, VAddr* hole = nullptr) const;
+
+    struct DbgWatch {
+        u32 write_pages{}; ///< Pages with write watchers.
+        u32 read_pages{};  ///< Pages with read watchers.
+        u32 max_write{};   ///< Highest write watcher count.
+        VAddr first{};     ///< First page with write watchers.
+        u32 first_write{}; ///< Its count.
+    };
+
+    /// test: the watchers on the pages of the range.
+    DbgWatch DbgWatchers(VAddr addr, u64 size) const;
+
+    /// test: gives the mapped pages of the range the protection their watchers ask for.
+    /// Returns the pages protected.
+    u64 DbgReprotect(VAddr addr, u64 size) const;
+
+    struct DbgAudit {
+        u64 watched{};     ///< GPU mapped pages with write watchers.
+        u64 writable{};    ///< Of them, the ones the host leaves writable.
+        VAddr first{};     ///< Lowest writable one.
+        VAddr last{};      ///< Highest writable one.
+        u32 first_write{}; ///< Watchers of the lowest one.
+        u64 vmas{};        ///< Lines of /proc/self/maps.
+    };
+
+    /// test: compares the write watchers of the GPU mapped pages with the protection the host
+    /// has on them (/proc/self/maps; the watchers must protect through mprotect).
+    DbgAudit DbgAuditProtection() const;
+
     /// Returns page aligned address.
     static constexpr VAddr GetPageAddr(VAddr addr) {
         return Common::AlignDown(addr, PM_PAGE_SIZE);

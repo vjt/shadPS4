@@ -373,7 +373,7 @@ s32 VmMap::MapMemory(VAddr* out_addr, u64 size, MemoryProt prot, MemoryProt max_
         }
 
         if (entry->IsGpuMapping() && !entry->IsBlockpool()) {
-            rasterizer->MapMemory(addr, size);
+            rasterizer->MapMemory(addr, size, "vm_map");
         }
     }
 
@@ -656,7 +656,7 @@ s32 VmMap::Protect(DmemManager& dmem, VAddr start, VAddr end, MemoryProt new_pro
                 impl.Protect(entry->start, entry->Size(), ToHostPerm(prot));
             }
             if (rasterizer && !had_gpu && entry->IsGpuMapping()) {
-                rasterizer->MapMemory(entry->start, entry->Size());
+                rasterizer->MapMemory(entry->start, entry->Size(), "protect");
             }
 
             SimplifyEntry(entry);
@@ -758,7 +758,7 @@ s32 VmMap::ProtectType(DmemManager& dmem, VAddr start, VAddr end, DmemMemoryType
                 impl.Protect(cur->start, cur->Size(), ToHostPerm(new_prot));
             }
             if (rasterizer && !had_gpu && cur->IsGpuMapping()) {
-                rasterizer->MapMemory(cur->start, cur->Size());
+                rasterizer->MapMemory(cur->start, cur->Size(), "protect_type");
             }
             dmem.UpdateMtype(cur->offset, cur->offset + cur->Size(), new_mtype);
 

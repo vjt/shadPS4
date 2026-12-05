@@ -71,7 +71,7 @@ bool Blockpool::Map(VmMapEntry& entry, VAddr addr, u64 size, MemoryProt prot, s3
     }
 
     if (entry.IsGpuMapping()) {
-        rasterizer->MapMemory(addr, size);
+        rasterizer->MapMemory(addr, size, "pool");
     }
 
     return true;

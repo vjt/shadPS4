@@ -5,6 +5,7 @@
 
 #include <mutex>
 #include <optional>
+#include <string>
 #include <thread>
 #include <unordered_set>
 #include <absl/container/flat_hash_map.h>
@@ -130,8 +131,22 @@ public:
     /// Marks all images as maybe GPU dirty within the provided range.
     void MarkAsMaybeGpuDirty(VAddr addr, size_t size);
 
-    /// Evicts any images that overlap the unmapped range.
-    void UnmapMemory(VAddr cpu_addr, size_t size);
+    /// Evicts any images that overlap the unmapped range. Returns their number (test).
+    u32 UnmapMemory(VAddr cpu_addr, size_t size);
+
+    /// test: the images and the page watchers on a range about to be GPU mapped.
+    void DbgBeforeMap(VAddr addr, u64 size, const char* src);
+
+    /// test: what SHADPS4_DIAGWALL asks for on a range that has just been GPU mapped.
+    void DbgAfterMap(VAddr addr, u64 size);
+
+    /// test: the images that track the page, AUDITIMG lines for the first three.
+    u32 DbgTrackedAt(VAddr page, bool print);
+
+    /// test: whether the page of the write fault being handled was modified from the GPU.
+    void DbgSetFaultGpu(bool gpu_modified) {
+        dbg_fault_gpu = gpu_modified;
+    }
 
     /// Schedules a copy of pending images for download back to CPU memory.
     void ProcessDownloadImages(bool is_submit);
@@ -405,7 +420,21 @@ private:
     void GarbageCollectImages();
     void GarbageCollectSamplers();
 
+    /// test: one image as text.
+    std::string DbgDescribe(const Image& image) const;
+
+    /// test: a track of a range that is not fully GPU mapped.
+    void DbgTrack(Image& image);
+
+    /// test: a clean image whose guest memory is not what was uploaded.
+    void DbgCheckStale(Image& image);
+
 private:
+    // test: DIAGWALL
+    static inline thread_local bool dbg_fault_gpu{};
+    static inline thread_local bool dbg_from_map{};
+    absl::flat_hash_map<VAddr, u32> dbg_track_lines;
+
     const Vulkan::Instance& instance;
     Vulkan::Scheduler& scheduler;
     Vulkan::Runtime& runtime;

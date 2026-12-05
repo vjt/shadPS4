@@ -2,7 +2,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <fstream>
+#include <string>
 #include <utility>
+#include <vector>
 #include "common/adaptive_mutex.h"
 #include "common/assert.h"
 #include "common/debug.h"
@@ -14,6 +19,7 @@
 #include "core/emulator_settings.h"
 #include "core/memory/kernel.h"
 #include "core/signals.h"
+#include "video_core/diag_wall.h"
 #include "video_core/page_manager.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 
@@ -121,6 +127,146 @@ struct PageManager::Impl {
         locks.reserve(start_page, end_page);
     }
 
+    // test: bytes of the range inside the GPU mapped ranges, first address outside them
+    u64 DbgMappedBytes(VAddr addr, u64 size, VAddr* hole) {
+        u64 mapped = 0;
+        VAddr next = addr;
+        VAddr first_hole = 0;
+        rasterizer->ForEachMappedRangeInRange(addr, size, [&](const auto& range) {
+            if (first_hole == 0 && range.lower() > next) {
+                first_hole = next;
+            }
+            mapped += range.upper() - range.lower();
+            next = range.upper();
+        });
+        if (first_hole == 0 && next < addr + size) {
+            first_hole = next;
+        }
+        if (hole) {
+            *hole = first_hole;
+        }
+        return mapped;
+    }
+
+    // test: the watchers on the pages of the range
+    PageManager::DbgWatch DbgWatchers(VAddr addr, u64 size) {
+        PageManager::DbgWatch watch{};
+        const u64 page_start = addr >> PM_PAGE_BITS;
+        const u64 page_end =
+            std::min<u64>(Common::DivCeil(addr + size, PM_PAGE_SIZE), NUM_ADDRESS_PAGES);
+        for (u64 page = page_start; page < page_end; ++page) {
+            const PageState* state = cached_pages.find(page);
+            if (!state) {
+                continue;
+            }
+            if (state->num_read_watchers != 0) {
+                ++watch.read_pages;
+            }
+            if (state->num_write_watchers == 0) {
+                continue;
+            }
+            if (watch.write_pages++ == 0) {
+                watch.first = page << PM_PAGE_BITS;
+                watch.first_write = state->num_write_watchers;
+            }
+            watch.max_write = std::max<u32>(watch.max_write, state->num_write_watchers);
+        }
+        return watch;
+    }
+
+    // test: the protection that the watchers of each page ask for, on the mapped pages of the range
+    u64 DbgReprotect(VAddr addr, u64 size) {
+        const u64 page_start = addr >> PM_PAGE_BITS;
+        const u64 page_end =
+            std::min<u64>(Common::DivCeil(addr + size, PM_PAGE_SIZE), NUM_ADDRESS_PAGES);
+        std::vector<u64> locked;
+        u64 protected_pages = 0;
+        u64 run_begin = 0;
+        u64 run_pages = 0;
+        Core::MemoryPermission run_perms{};
+        const auto flush = [&] {
+            if (run_pages != 0) {
+                ProtectMapped(run_begin << PM_PAGE_BITS, run_pages << PM_PAGE_BITS, run_perms);
+                protected_pages += run_pages;
+                run_pages = 0;
+            }
+        };
+        for (u64 page = page_start; page < page_end; ++page) {
+            const PageState* state = cached_pages.find(page);
+            if (!state) {
+                flush();
+                continue;
+            }
+            locks[page].lock();
+            locked.push_back(page);
+            const auto perms = state->Perms();
+            // Write-only is not a protection the host has (read watchers without write watchers).
+            const bool wanted = perms == Core::MemoryPermission::None ||
+                                perms == Core::MemoryPermission::Read;
+            if (!wanted || perms != run_perms) {
+                flush();
+            }
+            if (wanted) {
+                if (run_pages == 0) {
+                    run_begin = page;
+                    run_perms = perms;
+                }
+                ++run_pages;
+            }
+        }
+        flush();
+        for (const u64 page : locked) {
+            locks[page].unlock();
+        }
+        return protected_pages;
+    }
+
+    // test: write watchers of the GPU mapped pages against the host protection
+    PageManager::DbgAudit DbgAuditProtection() {
+        PageManager::DbgAudit audit{};
+        struct Vma {
+            VAddr start;
+            VAddr end;
+            bool writable;
+        };
+        std::vector<Vma> vmas;
+        std::ifstream maps{"/proc/self/maps"};
+        std::string line;
+        while (std::getline(maps, line)) {
+            unsigned long long start = 0;
+            unsigned long long end = 0;
+            char perms[8] = {};
+            if (std::sscanf(line.c_str(), "%llx-%llx %4s", &start, &end, perms) == 3) {
+                vmas.push_back({start, end, perms[1] == 'w'});
+            }
+        }
+        audit.vmas = vmas.size();
+        rasterizer->ForEachMappedRangeInRange(0, VAddr{1} << ADDRESS_BITS, [&](const auto& range) {
+            // The first area that ends after the start of the range; the file is sorted.
+            auto vma = std::upper_bound(vmas.begin(), vmas.end(), range.lower(),
+                                        [](VAddr addr, const Vma& v) { return addr < v.end; });
+            for (VAddr addr = range.lower(); addr < range.upper(); addr += PM_PAGE_SIZE) {
+                const PageState* state = cached_pages.find(addr >> PM_PAGE_BITS);
+                if (!state || state->num_write_watchers == 0) {
+                    continue;
+                }
+                ++audit.watched;
+                while (vma != vmas.end() && vma->end <= addr) {
+                    ++vma;
+                }
+                if (vma == vmas.end() || vma->start > addr || !vma->writable) {
+                    continue;
+                }
+                if (audit.writable++ == 0) {
+                    audit.first = addr;
+                    audit.first_write = state->num_write_watchers;
+                }
+                audit.last = addr;
+            }
+        });
+        return audit;
+    }
+
     void UpdatePageWatchers(VAddr addr, u64 size, PageOp write_op) {
         const u64 page_start = addr >> PM_PAGE_BITS;
         const u64 page_end = Common::DivCeil(addr + size, PM_PAGE_SIZE);
@@ -204,6 +350,9 @@ struct PageManager::Impl {
         u64 range_begin = base_page + page_start;
         u64 range_pages = 0;
         u64 potential_pages = 0;
+        u64 dbg_first = 0;
+        u64 dbg_last = 0;
+        u64 dbg_pages = 0;
 
         const auto release_pending = [&] {
             if (range_pages > 0) {
@@ -230,6 +379,12 @@ struct PageManager::Impl {
             const bool update_write = write_op != PageOp::None && write_mask.GetPage(page);
             const bool update_read = read_op != PageOp::None && read_mask.GetPage(page);
             const auto new_perms = state->Update(write_op, update_write, read_op, update_read);
+            if (update_write && write_op == PageOp::Track) {
+                if (dbg_pages++ == 0) {
+                    dbg_first = base_page + page;
+                }
+                dbg_last = base_page + page;
+            }
 
             if (new_perms != perms) [[unlikely]] {
                 // If the protection changed add pending (un)protect action
@@ -258,6 +413,22 @@ struct PageManager::Impl {
         for (u64 page = page_start; page != page_end; ++page) {
             if (auto* lock = locks.find(base_page + page)) {
                 lock->unlock();
+            }
+        }
+
+        // test: the buffer tracker watching pages outside the GPU mapped ranges
+        if (dbg_pages != 0) {
+            const VAddr dbg_addr = dbg_first << PM_PAGE_BITS;
+            const u64 dbg_size = (dbg_last - dbg_first + 1) << PM_PAGE_BITS;
+            if (!rasterizer->IsMapped(dbg_addr, dbg_size)) {
+                ++DiagWall::counters.buffer_unmapped;
+                static std::atomic<u32> lines{0};
+                if (DiagWall::Allow(lines, 60)) {
+                    VAddr hole = 0;
+                    const u64 mapped = DbgMappedBytes(dbg_addr, dbg_size, &hole);
+                    DiagWall::Print("BTRACK range={:x}+{:x} pages={} mapped={:x} hole={:x}",
+                                    dbg_addr, dbg_size, dbg_pages, mapped, hole);
+                }
             }
         }
     }
@@ -479,6 +650,22 @@ void PageManager::OnGpuUnmap(VAddr address, size_t size) {
 
 void PageManager::UpdatePageWatchers(VAddr addr, u64 size, PageOp write_op) const {
     impl->UpdatePageWatchers(addr, size, write_op);
+}
+
+u64 PageManager::DbgMappedBytes(VAddr addr, u64 size, VAddr* hole) const {
+    return impl->DbgMappedBytes(addr, size, hole);
+}
+
+PageManager::DbgWatch PageManager::DbgWatchers(VAddr addr, u64 size) const {
+    return impl->DbgWatchers(addr, size);
+}
+
+u64 PageManager::DbgReprotect(VAddr addr, u64 size) const {
+    return impl->DbgReprotect(addr, size);
+}
+
+PageManager::DbgAudit PageManager::DbgAuditProtection() const {
+    return impl->DbgAuditProtection();
 }
 
 void PageManager::UpdatePageWatchersForRegion(VAddr base_addr, const Bounds& bounds,

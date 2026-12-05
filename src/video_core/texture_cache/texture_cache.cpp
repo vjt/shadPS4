@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <atomic>
 #include <limits>
+#include <string>
 #include <xxhash.h>
 
 #include "common/assert.h"
@@ -13,6 +15,7 @@
 #include "core/memory/kernel.h"
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/buffer_cache/buffer_cache.h"
+#include "video_core/diag_wall.h"
 #include "video_core/page_manager.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
@@ -209,6 +212,18 @@ void TextureCache::InvalidateMemory(VAddr addr, size_t size) {
         const auto image_begin = image.info.guest_address;
         const auto image_end = image.info.guest_address + image.info.guest_size;
         if (image.Overlaps(addr, size)) {
+            // test: a write reaches an image that was tracked while not GPU mapped
+            if (image.dbg_unmapped && !dbg_from_map) {
+                ++DiagWall::counters.heals;
+                if (dbg_fault_gpu) {
+                    ++DiagWall::counters.heals_gpu;
+                }
+                static std::atomic<u32> lines{0};
+                if (DiagWall::Allow(lines, 200)) {
+                    DiagWall::Print("HEAL write={:x}+{:x} gpu={} {}", addr, size, dbg_fault_gpu,
+                                    DbgDescribe(image));
+                }
+            }
             // Modified region overlaps image, so the image was definitely accessed by this fault.
             // Untrack the image, so that the range is unprotected and the guest can write freely.
             image.flags |= ImageFlagBits::CpuDirty;
@@ -264,12 +279,225 @@ void TextureCache::MarkAsMaybeGpuDirty(VAddr addr, size_t size) {
     });
 }
 
-void TextureCache::UnmapMemory(VAddr cpu_addr, size_t size) {
+u32 TextureCache::UnmapMemory(VAddr cpu_addr, size_t size) {
     SmallVector<ImageId, 16> deleted_images;
     ForEachImageInRegion(cpu_addr, size, [&](ImageId id, Image&) { deleted_images.push_back(id); });
     for (const ImageId id : deleted_images) {
         // TODO: Download image data back to host.
         FreeImage(id);
+    }
+    return static_cast<u32>(deleted_images.size());
+}
+
+std::string TextureCache::DbgDescribe(const Image& image) const {
+    const auto& info = image.info;
+    return fmt::format(
+        "img={:x}+{:x} flags={:#x} track={:x}-{:x} fmt={} dim={}x{}x{} mips={}..{} layers={} "
+        "tile={} use={}{}{}{} born={} last={} unmapped={} atmap={} pgm={:#x} slot={} base={} "
+        "lastlv={} minlod={:#x}",
+        info.guest_address, info.guest_size, static_cast<u32>(image.flags), image.track_addr,
+        image.track_addr_end, vk::to_string(info.pixel_format), info.size.width, info.size.height,
+        info.size.depth, info.first_level, info.resources.levels, info.resources.layers,
+        static_cast<u32>(info.tile_mode), image.usage.texture ? "t" : "",
+        image.usage.storage ? "s" : "", image.usage.render_target ? "r" : "",
+        image.usage.depth_target ? "d" : "", image.dbg_born, image.tick_accessed_last,
+        image.dbg_unmapped, image.dbg_at_map, image.dbg_pgm, image.dbg_slot, image.dbg_base_level,
+        image.dbg_last_level, image.dbg_min_lod);
+}
+
+void TextureCache::DbgBeforeMap(VAddr addr, u64 size, const char* src) {
+    static std::atomic<bool> banner{false};
+    if (!banner.exchange(true)) {
+        DiagWall::Print("START mode={} readbacks={}", DiagWall::ModeName(),
+                        EmulatorSettings.GetReadbacksMode());
+    }
+
+    auto& counters = DiagWall::counters;
+    ++counters.maps;
+    counters.map_bytes += size;
+
+    const u64 again = page_manager.DbgMappedBytes(addr, size);
+    const auto watch = page_manager.DbgWatchers(addr, size);
+
+    SmallVector<ImageId, 16> image_ids;
+    ForEachImageInRegion(addr, size, [&](ImageId id, Image&) { image_ids.push_back(id); });
+
+    u32 tracked = 0;
+    u32 clean = 0;
+    u32 gpu_modified = 0;
+    u32 unmapped = 0;
+    u32 changed = 0;
+    u32 first_holders = 0;
+    for (const ImageId id : image_ids) {
+        Image& image = slot_images[id];
+        tracked += !image.IsUntracked();
+        clean += False(image.flags & ImageFlagBits::Dirty);
+        gpu_modified += True(image.flags & ImageFlagBits::GpuModified);
+        unmapped += image.dbg_unmapped;
+        // The tracked images that hold a watcher on the first watched page.
+        first_holders += !image.IsUntracked() &&
+                         image.track_addr < watch.first + PageManager::GetPageSize() &&
+                         watch.first < image.track_addr_end;
+    }
+
+    if (again != 0) {
+        ++counters.maps_again;
+    }
+    if (!image_ids.empty()) {
+        ++counters.maps_images;
+        counters.images_at_map += image_ids.size();
+        counters.tracked_at_map += tracked;
+        counters.clean_at_map += clean;
+    }
+    if (watch.write_pages != 0) {
+        ++counters.maps_watched;
+        counters.pages_at_map += watch.write_pages;
+    }
+
+    const bool notable = again != 0 || !image_ids.empty() || watch.write_pages != 0 ||
+                         watch.read_pages != 0;
+    static std::atomic<u32> map_lines{0};
+    const bool print = notable && DiagWall::Allow(map_lines, 400);
+
+    static std::atomic<u32> image_lines{0};
+    u32 shown = 0;
+    for (const ImageId id : image_ids) {
+        Image& image = slot_images[id];
+        // What the image holds against what the new mapping brings.
+        const char* memory = "none";
+        if (False(image.flags & (ImageFlagBits::Dirty | ImageFlagBits::GpuModified))) {
+            const u64 hash = HashBackingMemory(image.info.guest_address, image.info.guest_size);
+            if (image.dbg_hash == 0) {
+                image.dbg_hash = hash;
+            } else if (image.dbg_hash == hash) {
+                memory = "same";
+            } else {
+                memory = "changed";
+                ++changed;
+            }
+        }
+        image.dbg_at_map = true;
+        if (print && shown < 6 && DiagWall::Allow(image_lines, 1500)) {
+            ++shown;
+            DiagWall::Print("MAPIMG range={:x} mem={} {}", addr, memory, DbgDescribe(image));
+        }
+    }
+
+    if (print) {
+        DiagWall::Print("MAP src={} range={:x}+{:x} again={:x} imgs={} tracked={} clean={} "
+                        "gpumod={} unmapped={} memchanged={} wpages={} wmax={} rpages={} "
+                        "first={:x} w={} imgw={} bufmod={} bufgpu={}",
+                        src, addr, size, again, image_ids.size(), tracked, clean, gpu_modified,
+                        unmapped, changed, watch.write_pages, watch.max_write, watch.read_pages,
+                        watch.first, watch.first_write, first_holders,
+                        watch.write_pages != 0 &&
+                            buffer_cache.IsRegionCpuModified(watch.first,
+                                                             PageManager::GetPageSize()),
+                        buffer_cache.IsRegionGpuModified(addr, size));
+    }
+}
+
+u32 TextureCache::DbgTrackedAt(VAddr page, bool print) {
+    static std::atomic<u32> lines{0};
+    u32 count = 0;
+    ForEachImageInRegion(page, PageManager::GetPageSize(), [&](ImageId, Image& image) {
+        if (image.IsUntracked() || image.track_addr >= page + PageManager::GetPageSize() ||
+            image.track_addr_end <= page) {
+            return;
+        }
+        if (count++ < 3 && print && DiagWall::Allow(lines, 120)) {
+            DiagWall::Print("AUDITIMG page={:x} {}", page, DbgDescribe(image));
+        }
+    });
+    return count;
+}
+
+void TextureCache::DbgAfterMap(VAddr addr, u64 size) {
+    switch (DiagWall::GetMode()) {
+    case DiagWall::Mode::Tex:
+        dbg_from_map = true;
+        InvalidateMemory(addr, size);
+        dbg_from_map = false;
+        break;
+    case DiagWall::Mode::Untrack:
+    case DiagWall::Mode::Dirty: {
+        SmallVector<ImageId, 16> image_ids;
+        ForEachImageInRegion(addr, size, [&](ImageId id, Image&) { image_ids.push_back(id); });
+        for (const ImageId id : image_ids) {
+            Image& image = slot_images[id];
+            std::scoped_lock lk{image.mutex};
+            if (DiagWall::GetMode() == DiagWall::Mode::Untrack) {
+                UntrackImage(id);
+            } else {
+                image.flags |= ImageFlagBits::CpuDirty;
+            }
+        }
+        break;
+    }
+    case DiagWall::Mode::Protect:
+        page_manager.DbgReprotect(addr, size);
+        break;
+    default:
+        break;
+    }
+}
+
+void TextureCache::DbgTrack(Image& image) {
+    const VAddr addr = image.info.guest_address;
+    const u64 size = image.info.guest_size;
+    VAddr hole = 0;
+    const u64 mapped = page_manager.DbgMappedBytes(addr, size, &hole);
+    if (mapped == size) {
+        return;
+    }
+    image.dbg_unmapped = true;
+    ++DiagWall::counters.tracks_unmapped;
+    // Two lines per image address.
+    static std::atomic<u32> lines{0};
+    if (dbg_track_lines[addr]++ >= 2 || !DiagWall::Allow(lines, 400)) {
+        return;
+    }
+    // The levels whose memory is GPU mapped, from the first one the image holds.
+    std::string levels;
+    for (u32 mip = image.info.first_level; mip < image.info.resources.levels; ++mip) {
+        const auto& layout = image.info.mips_layout[mip];
+        const bool level_mapped =
+            layout.size != 0 &&
+            page_manager.DbgMappedBytes(addr + layout.offset, layout.size) == layout.size;
+        levels += level_mapped ? '1' : '0';
+    }
+    DiagWall::Print("TRACK mapped={:x} hole={:x} levels={} {}", mapped, hole, levels,
+                    DbgDescribe(image));
+}
+
+void TextureCache::DbgCheckStale(Image& image) {
+    // Every 16th lookup of an image tracked unmapped or found at a map, every 256th of the others.
+    const u32 every = image.dbg_unmapped || image.dbg_at_map ? 16 : 256;
+    const auto NotFromMemory = ImageFlagBits::Dirty | ImageFlagBits::GpuModified;
+    if (++image.dbg_uses % every != 0 || image.dbg_hash == 0 ||
+        True(image.flags & NotFromMemory)) {
+        return;
+    }
+    const VAddr addr = image.info.guest_address;
+    const u64 size = image.info.guest_size;
+    const u64 hash = HashBackingMemory(addr, size);
+    // A write that faulted meanwhile made the image dirty; the arena may hold a GPU write.
+    if (hash == image.dbg_hash || True(image.flags & NotFromMemory) ||
+        buffer_cache.IsRegionGpuModified(addr, size)) {
+        return;
+    }
+    // Each change is reported once.
+    image.dbg_hash = hash;
+    ++DiagWall::counters.stale_images;
+    static std::atomic<u32> lines{0};
+    if (DiagWall::Allow(lines, 200)) {
+        const auto watch =
+            page_manager.DbgWatchers(image.info.guest_address, image.info.guest_size);
+        DiagWall::Print("STALEIMG wpages={} wmax={} mapped={:x} {}", watch.write_pages,
+                        watch.max_write,
+                        page_manager.DbgMappedBytes(image.info.guest_address,
+                                                    image.info.guest_size),
+                        DbgDescribe(image));
     }
 }
 
@@ -777,6 +1005,7 @@ ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc) {
         }
     }
     UpdateImage(image_id);
+    DbgCheckStale(image);
     return image.FindView(desc.view_info);
 }
 
@@ -936,6 +1165,8 @@ void TextureCache::RefreshImage(Image& image) {
     }
 
     image.gpu_hash = 0;
+    // test: what the upload reads
+    image.dbg_hash = HashBackingMemory(image.info.guest_address, image.info.guest_size);
 
     const u32 num_layers = image.info.resources.layers;
     const u32 num_mips = image.info.resources.levels;
@@ -1043,6 +1274,7 @@ void TextureCache::RegisterImage(ImageId image_id) {
     ASSERT_MSG(False(image.flags & ImageFlagBits::Registered),
                "Trying to register an already registered image");
     image.flags |= ImageFlagBits::Registered;
+    image.dbg_born = DiagWall::Ms();
     image.memory_usage_counter = &total_used_memory;
     total_used_memory += Common::AlignUp(image.SizeBytes(), 1024);
     image_lru_cache.Insert(image, gc_tick);
@@ -1087,6 +1319,7 @@ void TextureCache::TrackImage(ImageId image_id) {
         return;
     }
 
+    DbgTrack(image);
     std::scoped_lock lk{image.mutex};
     if (image.IsUntracked()) {
         page_manager.UpdatePageWatchers(image_begin, image.info.guest_size, PageOp::Track);
@@ -1119,6 +1352,7 @@ void TextureCache::UntrackImage(ImageId image_id) {
     }
     image.track_addr = 0;
     image.track_addr_end = 0;
+    image.dbg_unmapped = false;
 }
 
 void TextureCache::UntrackImageHead(ImageId image_id) {

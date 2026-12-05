@@ -193,6 +193,18 @@ public:
     u64 head_hash{};
     u64 tail_hash{};
 
+    // test: DIAGWALL
+    u64 dbg_born{};        ///< When it was registered, in ms.
+    u64 dbg_pgm{};         ///< Last shader that looked it up as a texture.
+    u32 dbg_slot{};        ///< Its image slot.
+    u32 dbg_base_level{};  ///< base_level, last_level and min_lod of that T#.
+    u32 dbg_last_level{};
+    u32 dbg_min_lod{};
+    u32 dbg_uses{};        ///< Lookups since it was flagged.
+    u64 dbg_hash{};        ///< Hash of its guest memory at the last upload.
+    bool dbg_unmapped{};   ///< Tracked while its range was not fully GPU mapped.
+    bool dbg_at_map{};     ///< Registered on a range when the range was GPU mapped.
+
     struct {
         u32 texture : 1;
         u32 storage : 1;

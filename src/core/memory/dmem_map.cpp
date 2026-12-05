@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <atomic>
+#include <map>
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "common/elf_info.h"
@@ -10,6 +12,7 @@
 #include "core/memory/dmem_map.h"
 #include "core/memory/kernel.h"
 #include "core/memory/vm_map.h"
+#include "video_core/diag_wall.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 
 namespace Core {
@@ -244,6 +247,26 @@ s32 DmemManager::MapDirectMemory(VmMap& map, VAddr* out_addr, u64 length,
 
         entry = map.Insert(prev, vaddr, end, m_dmem_object, phys_addr, prot, max_prot, eflags, "");
 
+        // test: direct memory that is mapped at another address too, or was mapped before
+        {
+            static std::map<PAddr, VAddr> mapped_before;
+            static std::atomic<u32> lines{0};
+            const bool alias = CheckRmapAlias(phys_addr, phys_end, vaddr, end);
+            const auto before = mapped_before.find(phys_addr);
+            const VAddr prev_va = before != mapped_before.end() ? before->second : 0;
+            if (alias) {
+                ++DiagWall::counters.dmem_alias;
+            }
+            if (prev_va != 0) {
+                ++DiagWall::counters.dmem_again;
+            }
+            if ((alias || prev_va != 0) && DiagWall::Allow(lines, 300)) {
+                DiagWall::Print("DMEM va={:x}+{:x} phys={:x} prot={:#x} alias={} prev_va={:x}",
+                                vaddr, length, phys_addr, static_cast<u32>(prot), alias, prev_va);
+            }
+            mapped_before[phys_addr] = vaddr;
+        }
+
         RmapInsert(&map, vaddr, end, phys_addr);
     }
 
@@ -273,7 +296,7 @@ s32 DmemManager::MapDirectMemory(VmMap& map, VAddr* out_addr, u64 length,
 
             // GPU mapping.
             if (True(prot & MemoryProt::GpuReadWrite)) {
-                rasterizer->MapMemory(vaddr + (cursor - phys_addr), entry_end - cursor);
+                rasterizer->MapMemory(vaddr + (cursor - phys_addr), entry_end - cursor, "dmem");
             }
 
             cursor = entry_end;
