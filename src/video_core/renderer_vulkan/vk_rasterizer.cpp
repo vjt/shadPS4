@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <atomic>
+#include <fmt/core.h>
 #include "common/debug.h"
 #include "core/debug_state.h"
 #include "core/emulator_settings.h"
@@ -1420,6 +1422,18 @@ u64 Rasterizer::MappedSize(VAddr addr, u64 size, VideoCore::ObtainBufferFlags* f
         const VAddr last_end = std::prev(mapped_ranges.upper_bound(range))->upper();
         if (flags && last_end != end) {
             *flags |= VideoCore::ObtainBufferFlags::HasHoles;
+        }
+        if (size >= 1_GB) {
+            static std::atomic<u64> n{};
+            static std::atomic<u64> bytes{};
+            const u64 i = n++;
+            bytes += last_end - addr;
+            if (i < 200 || (i & (i - 1)) == 0) {
+                u64 runs = 0;
+                ForEachMappedRangeInRange(addr, last_end - addr, [&](const auto&) { ++runs; });
+                fmt::print(stderr, "DIAGCAP n={} addr={:#x} size={:#x} first_end={:#x} last_end={:#x} bound={:#x} runs={} total_bound={:#x}\n",
+                           i, addr, size, end - addr, last_end, last_end - addr, runs, bytes.load());
+            }
         }
         end = last_end;
     }
