@@ -230,6 +230,14 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
     const u64 first_block = device_addr >> block_shift;
     const u64 last_block = (device_addr + size - 1) >> block_shift;
     const auto* arena = GetArena(first_block, last_block);
+    if (True(flags & ObtainBufferFlags::HasHoles)) {
+        // Unmapped pages stay non-resident and untracked.
+        flags = (flags ^ ObtainBufferFlags::HasHoles) | ObtainBufferFlags::IgnoreStreamBuffer;
+        rasterizer.ForEachMappedRangeInRange(device_addr, size, [&](const auto& mapped) {
+            (void)ObtainBuffer(mapped.lower(), mapped.upper() - mapped.lower(), flags);
+        });
+        return {arena, arena->Offset(device_addr)};
+    }
     EnsureResident(arena, first_block, last_block);
     if (is_written) {
         texture_cache.MarkAsMaybeGpuDirty(device_addr, size);
