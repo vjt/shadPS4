@@ -1,6 +1,12 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <ctime>
+#include <thread>
+
 #include "common/debug.h"
 #include "core/debug_state.h"
 #include "core/emulator_settings.h"
@@ -17,12 +23,15 @@
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_shader_hle.h"
+#include "video_core/tess_diag.h"
 #include "video_core/texture_cache/image_view.h"
 #include "video_core/texture_cache/texture_cache.h"
 
 #include <vulkan/vulkan_format_traits.hpp>
 
 namespace Vulkan {
+
+static Rasterizer* tessdiag_rasterizer{};
 
 static Shader::PushData MakeUserData(const AmdGpu::Regs& regs) {
     // TODO(roamic): Add support for multiple viewports and geometry shaders when ViewportIndex
@@ -50,6 +59,13 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
         liverpool->BindRasterizer(this);
     }
     memory->SetRasterizer(this);
+
+    tessdiag_rasterizer = this;
+    TessDiag::on_key_zero = [](const u32* user_data, s32 ptr_index, u32 dword_offset,
+                               u64 pgm_hash, u32 sw_stage) {
+        tessdiag_rasterizer->TessDiagKeyZero(user_data, ptr_index, dword_offset, pgm_hash,
+                                             sw_stage);
+    };
 
     scheduler.SetSubmitCallback([this](Vulkan::SubmitInfo& info) {
         runtime.FlushBarriers();
@@ -1318,10 +1334,12 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
     if (!is_gds) {
         texture_cache.ClearMeta(address);
         if (!buffer_cache.IsRegionGpuModified(address, num_bytes)) {
+            TessDiag::Log(address, num_bytes, TessDiag::Kind::FillRam);
             u32* buffer = std::bit_cast<u32*>(address);
             std::fill(buffer, buffer + (num_bytes / sizeof(u32)), value);
             return;
         }
+        TessDiag::Log(address, num_bytes, TessDiag::Kind::FillGpu);
     }
     const auto [buffer, offset] = [&] -> std::pair<const VideoCore::Buffer*, u64> {
         if (is_gds) {
@@ -1338,9 +1356,13 @@ void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, b
         if (!src_gds && !buffer_cache.IsRegionGpuModified(src, num_bytes) &&
             !texture_cache.FindImageFromRange(src, num_bytes)) {
             // Both buffers were not transferred to GPU yet. Can safely copy in host memory.
+            TessDiag::Log(dst, num_bytes, TessDiag::Kind::CopyRam);
             std::memcpy(std::bit_cast<void*>(dst), std::bit_cast<void*>(src), num_bytes);
             return;
         }
+    }
+    if (!dst_gds) {
+        TessDiag::Log(dst, num_bytes, TessDiag::Kind::CopyGpu);
     }
     texture_cache.InvalidateMemoryFromGPU(dst, num_bytes);
     const auto* gds_buffer = buffer_cache.GetGdsBuffer();
@@ -1365,6 +1387,257 @@ void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, b
         .size = num_bytes,
     };
     runtime.CopyBuffer(src_buffer, dst_buffer, std::span{&copy, 1});
+}
+
+void Rasterizer::TessDiagKeyZero(const u32* user_data, s32 ptr_index, u32 dword_offset,
+                                 u64 pgm_hash, u32 sw_stage) {
+    using ull = unsigned long long;
+    static constexpr u32 MaxEvents = 3;
+    static constexpr u64 ConstsSize = 9 * sizeof(u32);
+    static u32 num_events{};
+    static u64 last_cursor{};
+    static u32 last_seq{};
+
+    const u32 seq = TessDiag::submit_seq.load(std::memory_order_relaxed);
+    const u64 cursor = TessDiag::cursor;
+    if (num_events != 0 && cursor == last_cursor && seq == last_seq) {
+        // The same draw, seen again by another stage or by the compile.
+        return;
+    }
+    if (num_events >= MaxEvents) {
+        return;
+    }
+    const u32 ev = ++num_events;
+    last_cursor = cursor;
+    last_seq = seq;
+
+    const auto& regs = liverpool->regs;
+    const u64 span_start = TessDiag::span_start;
+    const u64 span_end = TessDiag::span_end;
+    const u32 hdr = TessDiag::cur_header;
+    const auto in_span = [&](u64 addr) { return addr >= span_start && addr < span_end; };
+
+    // Where the V# is, and where it points.
+    const bool sharp_inline = ptr_index < 0;
+    const u32* table = user_data;
+    if (!sharp_inline) {
+        u64 table_addr;
+        std::memcpy(&table_addr, &user_data[ptr_index], sizeof(table_addr));
+        table = reinterpret_cast<const u32*>(table_addr & 0xFFFFFFFFFFFFULL);
+    }
+    const u64 sharp = reinterpret_cast<u64>(table + dword_offset);
+    AmdGpu::Buffer vsharp;
+    std::memcpy(&vsharp, table + dword_offset, sizeof(vsharp));
+    const u64 base = vsharp.base_address;
+
+    // a. The draw.
+    std::fprintf(stderr,
+                 "TESSDIAG2 ev=%u draw t=%ld pgm=%#llx stage=%u num_indices=%u num_instances=%u "
+                 "hdr=%#x op=%#x pred=%u stage_enable=%#x prim=%u\n",
+                 ev, long(std::time(nullptr)), ull(pgm_hash), sw_stage, regs.num_indices,
+                 regs.num_instances.num_instances, hdr, (hdr >> 8) & 0xffu, hdr & 1u,
+                 u32(regs.stage_enable.raw), u32(regs.primitive_type));
+
+    // b. The parse context.
+    const s64 ud_reg = user_data - &regs.reg_array[AmdGpu::Regs::ShRegWordOffset];
+    std::fprintf(stderr,
+                 "TESSDIAG2 ev=%u ctx seq=%u clear_state_seq=%u span=%#llx-%#llx cursor=%#llx "
+                 "base=%#llx base_off=%lld base_in_span=%d sharp_inline=%d sharp=%#llx "
+                 "sharp_off=%lld sharp_in_span=%d ud_reg=%#llx ptr_index=%d dword_off=%u "
+                 "pending_cmds=%u\n",
+                 ev, seq, TessDiag::clear_state_seq, ull(span_start), ull(span_end), ull(cursor),
+                 ull(base), static_cast<long long>(base - cursor), int(in_span(base)),
+                 int(sharp_inline), ull(sharp),
+                 sharp_inline ? 0LL : static_cast<long long>(sharp - cursor),
+                 int(!sharp_inline && in_span(sharp)), ull(ud_reg), ptr_index, dword_offset,
+                 liverpool->NumPendingCommands());
+
+    // c. The packets that last wrote the program registers and the registers leading to the V#.
+    const auto print_reg = [&](const char* what, u32 index, s64 reg) {
+        if (reg < 0 || reg >= s64(TessDiag::NumShRegs)) {
+            std::fprintf(stderr, "TESSDIAG2 ev=%u reg what=%s[%u] sh=%lld out_of_range\n", ev,
+                         what, index, static_cast<long long>(reg));
+            return;
+        }
+        const auto& src = TessDiag::sh_source[static_cast<size_t>(reg)];
+        const u32 value =
+            regs.reg_array[AmdGpu::Regs::ShRegWordOffset + static_cast<size_t>(reg)];
+        std::fprintf(stderr,
+                     "TESSDIAG2 ev=%u reg what=%s[%u] sh=%#llx val=%#x packet=%#llx seq=%u "
+                     "queue=%u cursor_minus_packet=%lld packet_in_span=%d\n",
+                     ev, what, index, ull(reg), value, ull(src.packet), src.seq, src.queue,
+                     static_cast<long long>(cursor - src.packet), int(in_span(src.packet)));
+    };
+    for (u32 i = 0; i < 4; ++i) {
+        // PGM_LO, PGM_HI, RSRC1, RSRC2 sit right before the user data.
+        print_reg("pgm", i, ud_reg - 4 + i);
+    }
+    if (sharp_inline) {
+        for (u32 i = 0; i < 4; ++i) {
+            print_reg("ud_sharp", dword_offset + i, ud_reg + dword_offset + i);
+        }
+    } else {
+        for (u32 i = 0; i < 2; ++i) {
+            print_reg("ud_ptr", u32(ptr_index) + i, ud_reg + ptr_index + i);
+        }
+    }
+
+    // d. The memory tracker and the emulator's own writes. -1 = not asked (the V# sits in the
+    // registers, or the address is past what the tracker covers).
+    const bool sharp_guest = !sharp_inline;
+    const auto tracked = [&](u64 addr, u64 size, bool gpu) {
+        if (addr + size > (1ULL << 40)) {
+            return -1;
+        }
+        return int(gpu ? buffer_cache.IsRegionGpuModified(addr, size)
+                       : buffer_cache.IsRegionCpuModified(addr, size));
+    };
+    std::fprintf(stderr,
+                 "TESSDIAG2 ev=%u mem base=%#llx gpu_mod=%d cpu_mod=%d mapped=%d sharp_gpu_mod=%d "
+                 "sharp_cpu_mod=%d sharp_mapped=%d\n",
+                 ev, ull(base), tracked(base, ConstsSize, true), tracked(base, ConstsSize, false),
+                 int(IsMapped(base, ConstsSize)),
+                 sharp_guest ? tracked(sharp, sizeof(vsharp), true) : -1,
+                 sharp_guest ? tracked(sharp, sizeof(vsharp), false) : -1,
+                 sharp_guest ? int(IsMapped(sharp, sizeof(vsharp))) : -1);
+    {
+        const u32 next = TessDiag::ring_next.load(std::memory_order_relaxed);
+        const u32 filled = next < TessDiag::RingSize ? next : TessDiag::RingSize;
+        const u64 page = base & ~0xFFFULL;
+        const auto overlaps = [](const TessDiag::WriteBack& e, u64 addr, u64 size) {
+            return e.addr < addr + size && addr < e.addr + e.size;
+        };
+        u32 base_hits = 0, sharp_hits = 0, page_hits = 0;
+        // From the newest entry back.
+        for (u32 age = 0; age < filled; ++age) {
+            const auto e = TessDiag::ring[(next - 1 - age) % TessDiag::RingSize];
+            const bool on_base = overlaps(e, base, ConstsSize);
+            const bool on_sharp = sharp_guest && overlaps(e, sharp, sizeof(vsharp));
+            page_hits += overlaps(e, page, 0x1000) ? 1 : 0;
+            if (!on_base && !on_sharp) {
+                continue;
+            }
+            base_hits += on_base ? 1 : 0;
+            sharp_hits += on_sharp ? 1 : 0;
+            if (base_hits + sharp_hits <= 16) {
+                const char* kind = e.kind < TessDiag::KindNames.size()
+                                       ? TessDiag::KindNames[e.kind]
+                                       : "torn";
+                std::fprintf(stderr,
+                             "TESSDIAG2 ev=%u wb on=%s age=%u kind=%s addr=%#llx size=%#x "
+                             "seq=%u\n",
+                             ev, on_base ? (on_sharp ? "base+sharp" : "base") : "sharp", age, kind,
+                             ull(e.addr), e.size, e.seq);
+            }
+        }
+        std::fprintf(stderr,
+                     "TESSDIAG2 ev=%u wbsum logged=%u scanned=%u base_hits=%u sharp_hits=%u "
+                     "page_hits=%u\n",
+                     ev, next, filled, base_hits, sharp_hits, page_hits);
+    }
+
+    // The counters.
+    std::fprintf(stderr,
+                 "TESSDIAG2 ev=%u cnt cond_exec=%u cond_skip=%u set_predication=%u "
+                 "predicate_draws=%u copy_data=%u rewind=%u rewind_waits=%u\n",
+                 ev, TessDiag::num_cond_exec, TessDiag::num_cond_skip,
+                 TessDiag::num_set_predication, TessDiag::num_predicate_draws,
+                 TessDiag::num_copy_data, TessDiag::num_rewind, TessDiag::num_rewind_waits);
+
+    const auto read_consts = [&](int ms) {
+        std::array<u32, 9> w;
+        std::memcpy(w.data(), reinterpret_cast<const void*>(base), ConstsSize);
+        std::fprintf(stderr,
+                     "TESSDIAG2 ev=%u reread +%dms pending_cmds=%u %x,%x,%x,%x,%x,%x,%x,%x,%x\n",
+                     ev, ms, liverpool->NumPendingCommands(), w[0], w[1], w[2], w[3], w[4], w[5],
+                     w[6], w[7], w[8]);
+    };
+    read_consts(0);
+
+    // e. 32 dwords before the base and 32 from it, as far as the memory is GPU mapped.
+    {
+        u64 start = base - 32 * sizeof(u32);
+        u32 num_dwords = 64;
+        if (!IsMapped(start, num_dwords * sizeof(u32))) {
+            start = base;
+            num_dwords = IsMapped(base, 32 * sizeof(u32)) ? 32 : 0;
+        }
+        if (num_dwords == 0) {
+            std::fprintf(stderr, "TESSDIAG2 ev=%u dump skipped: not mapped\n", ev);
+        }
+        for (u32 i = 0; i < num_dwords; i += 8) {
+            std::array<u32, 8> w;
+            std::memcpy(w.data(), reinterpret_cast<const void*>(start + i * sizeof(u32)),
+                        sizeof(w));
+            std::fprintf(stderr,
+                         "TESSDIAG2 ev=%u dump %#llx: %08x %08x %08x %08x %08x %08x %08x %08x\n",
+                         ev, ull(start + i * sizeof(u32)), w[0], w[1], w[2], w[3], w[4], w[5], w[6],
+                         w[7]);
+        }
+    }
+
+    // The command stream up to the draw: 48 dwords before the cursor and 16 from it, inside the
+    // span being parsed.
+    if (in_span(cursor)) {
+        const u64 first = cursor - span_start >= 48 * sizeof(u32) ? cursor - 48 * sizeof(u32)
+                                                                   : span_start;
+        const u64 last = span_end - cursor >= 16 * sizeof(u32) ? cursor + 16 * sizeof(u32)
+                                                                : span_end;
+        for (u64 addr = first; addr + 8 * sizeof(u32) <= last; addr += 8 * sizeof(u32)) {
+            std::array<u32, 8> w;
+            std::memcpy(w.data(), reinterpret_cast<const void*>(addr), sizeof(w));
+            std::fprintf(stderr,
+                         "TESSDIAG2 ev=%u pm4 %#llx: %08x %08x %08x %08x %08x %08x %08x %08x\n",
+                         ev, ull(addr), w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+        }
+    }
+
+    // f. Does the guest write the constants later?
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    read_consts(1);
+    std::this_thread::sleep_for(std::chrono::milliseconds(9));
+    read_consts(10);
+    std::this_thread::sleep_for(std::chrono::milliseconds(90));
+    read_consts(100);
+
+    // Last, because it reads the shader binaries: the stages the pipeline cache binds for this
+    // stage configuration, hash@address.
+    {
+        using VgtStages = AmdGpu::ShaderStageEnable::VgtStages;
+        u32 used = 1u << 0;
+        switch (regs.stage_enable.Stages()) {
+        case VgtStages::Vs:
+            used |= 1u << 1;
+            break;
+        case VgtStages::EsGs:
+            used |= (1u << 3) | (1u << 2);
+            break;
+        case VgtStages::LsHs:
+            used |= (1u << 4) | (1u << 1) | (1u << 5);
+            break;
+        case VgtStages::LsHsEsGs:
+            used |= (1u << 4) | (1u << 3) | (1u << 5) | (1u << 2);
+            break;
+        default:
+            break;
+        }
+        std::array<ull, 6> hashes{};
+        std::array<ull, 6> addrs{};
+        for (u32 i = 0; i < 6; ++i) {
+            const auto* pgm = regs.ProgramForStage(i);
+            addrs[i] = ull(reinterpret_cast<u64>(pgm->Address<u32*>()));
+            if ((used & (1u << i)) != 0 && regs.stage_enable.IsStageEnabled(i) &&
+                pgm->Address<u32*>() != nullptr) {
+                hashes[i] = ull(AmdGpu::GetParams(*pgm).hash);
+            }
+        }
+        std::fprintf(stderr,
+                     "TESSDIAG2 ev=%u stages fs=%#llx@%#llx vs=%#llx@%#llx gs=%#llx@%#llx "
+                     "es=%#llx@%#llx hs=%#llx@%#llx ls=%#llx@%#llx\n",
+                     ev, hashes[0], addrs[0], hashes[1], addrs[1], hashes[2], addrs[2], hashes[3],
+                     addrs[3], hashes[4], addrs[4], hashes[5], addrs[5]);
+    }
+    std::fflush(stderr);
 }
 
 u32 Rasterizer::ReadDataFromGds(u32 gds_offset) {

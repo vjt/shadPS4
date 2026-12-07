@@ -18,6 +18,7 @@
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
+#include "video_core/tess_diag.h"
 #include "video_core/texture_cache/host_compatibility.h"
 #include "video_core/texture_cache/texture_cache.h"
 #include "video_core/texture_cache/tile_manager.h"
@@ -170,6 +171,7 @@ void TextureCache::DownloadImageMemory(ImageId image_id, DownloadMemoryFlags fla
             std::scoped_lock lk{image.mutex};
             MarkDirtyIfEdgesModified(image);
             if (False(image.flags & ImageFlagBits::Dirty)) {
+                TessDiag::Log(image_addr, copy_size, TessDiag::Kind::ImgDownload);
                 Core::Memory::Instance()->TryWriteBacking(std::bit_cast<u8*>(image_addr),
                                                           download.mapped, copy_size);
                 if (discard_buffer_cache) {

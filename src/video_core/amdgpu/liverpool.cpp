@@ -18,6 +18,7 @@
 #include "video_core/amdgpu/pm4_cmds.h"
 #include "video_core/renderdoc.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
+#include "video_core/tess_diag.h"
 
 namespace AmdGpu {
 
@@ -51,6 +52,23 @@ static const char* acb_task_name[] = NAME_ARRAY(ACB_TASK, MAX_NAMES);
 #define RESUME_ASC(task, id) RESUME(task, acb_task_name[id])
 
 std::array<u8, 48_KB> Liverpool::ConstantEngine::constants_heap;
+
+static bool IsDrawOpcode(PM4ItOpcode opcode) {
+    switch (opcode) {
+    case PM4ItOpcode::DrawIndex2:
+    case PM4ItOpcode::DrawIndexOffset2:
+    case PM4ItOpcode::DrawIndexAuto:
+    case PM4ItOpcode::DrawIndirect:
+    case PM4ItOpcode::DrawIndirectCountMulti:
+    case PM4ItOpcode::DrawIndirectMulti:
+    case PM4ItOpcode::DrawIndexIndirect:
+    case PM4ItOpcode::DrawIndexIndirectMulti:
+    case PM4ItOpcode::DrawIndexIndirectCountMulti:
+        return true;
+    default:
+        return false;
+    }
+}
 
 static std::span<const u32> NextPacket(std::span<const u32> span, size_t offset) {
     if (offset > span.size()) {
@@ -220,6 +238,8 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
         }
         case PM4ItOpcode::DumpConstRam: {
             const auto* dump_const = reinterpret_cast<const PM4DumpConstRam*>(header);
+            TessDiag::Log(dump_const->Address<u64>(), dump_const->Size(),
+                          TessDiag::Kind::DumpConstRam);
             memcpy(dump_const->Address<void*>(),
                    cblock.constants_heap.data() + dump_const->Offset(), dump_const->Size());
             break;
@@ -275,12 +295,20 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
 Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
     FIBER_ENTER(dcb_task_name);
 
+    if (TessDiag::depth++ == 0) {
+        TessDiag::submit_seq.fetch_add(1, std::memory_order_relaxed);
+    }
+
     auto base_addr = reinterpret_cast<uintptr_t>(dcb.data());
     while (!dcb.empty()) {
         ProcessCommands();
 
         const auto* header = reinterpret_cast<const PM4Header*>(dcb.data());
         const u32 type = header->type;
+        TessDiag::span_start = base_addr;
+        TessDiag::span_end = reinterpret_cast<u64>(dcb.data() + dcb.size());
+        TessDiag::cursor = reinterpret_cast<u64>(header);
+        TessDiag::cur_header = header->raw;
 
         switch (type) {
         default:
@@ -297,6 +325,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
         case 3:
             const u32 count = header->type3.NumWords();
             const PM4ItOpcode opcode = header->type3.opcode;
+            if ((header->raw & 1u) != 0 && IsDrawOpcode(opcode)) {
+                ++TessDiag::num_predicate_draws;
+            }
             switch (opcode) {
             case PM4ItOpcode::Nop: {
                 const auto* nop = reinterpret_cast<const PM4CmdNop*>(header);
@@ -346,6 +377,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                 break;
             }
             case PM4ItOpcode::ClearState: {
+                TessDiag::clear_state_seq = TessDiag::submit_seq.load(std::memory_order_relaxed);
                 regs.SetDefaults();
                 break;
             }
@@ -440,6 +472,8 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                                  (set_data->reg_offset - 0x200);
                     std::memcpy(addr, header + 2, set_size);
                 } else {
+                    TessDiag::NoteShRegs(set_data->reg_offset.Value(), count - 1,
+                                         reinterpret_cast<u64>(header), 0);
                     std::memcpy(&regs.reg_array[Regs::ShRegWordOffset + set_data->reg_offset],
                                 header + 2, set_size);
                 }
@@ -452,6 +486,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                 break;
             }
             case PM4ItOpcode::SetPredication: {
+                ++TessDiag::num_set_predication;
                 LOG_WARNING(Render, "Unimplemented IT_SET_PREDICATION");
                 break;
             }
@@ -717,6 +752,8 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                         static constexpr u64 OcclusionCounterValidMask = 0x8000000000000000ULL;
                         static constexpr u64 OcclusionCounterStep = 0x2FFFFFFULL;
                         u64* results = event->Address<u64*>();
+                        TessDiag::Log(reinterpret_cast<u64>(results), u64(num_counter_pairs) * 16,
+                                      TessDiag::Kind::ZpassDone);
                         for (s32 i = 0; i < num_counter_pairs; ++i, results += 2) {
                             *results = pixel_counter | OcclusionCounterValidMask;
                         }
@@ -732,6 +769,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                 }
                 event_eos->SignalFence([](void* address, u64 data, u32 num_bytes) {
                     auto* memory = Core::Memory::Instance();
+                    TessDiag::Log(reinterpret_cast<u64>(address), num_bytes, TessDiag::Kind::Eos);
                     ASSERT(memory->TryWriteBacking(address, &data, num_bytes));
                 });
                 if (event_eos->command == PM4CmdEventWriteEos::Command::GdsStore) {
@@ -739,6 +777,8 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                     if (rasterizer) {
                         rasterizer->Finish();
                         const u32 value = rasterizer->ReadDataFromGds(event_eos->gds_index);
+                        TessDiag::Log(reinterpret_cast<u64>(event_eos->Address()), sizeof(u32),
+                                      TessDiag::Kind::Eos);
                         *event_eos->Address() = value;
                     }
                 }
@@ -752,6 +792,8 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                 event_eop->SignalFence(
                     [](void* address, u64 data, u32 num_bytes) {
                         auto* memory = Core::Memory::Instance();
+                        TessDiag::Log(reinterpret_cast<u64>(address), num_bytes,
+                                      TessDiag::Kind::Eop);
                         ASSERT(memory->TryWriteBacking(address, &data, num_bytes));
                     },
                     [] { Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxEop); });
@@ -803,6 +845,8 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                     if (rasterizer) {
                         rasterizer->OnFence();
                     }
+                    TessDiag::Log(reinterpret_cast<u64>(address), data_size,
+                                  TessDiag::Kind::WriteData);
                     std::memcpy(address, write_data->data, data_size);
                 } else {
                     UNREACHABLE();
@@ -811,6 +855,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
             }
             case PM4ItOpcode::CopyData: {
                 const auto* copy_data = reinterpret_cast<const PM4CmdCopyData*>(header);
+                ++TessDiag::num_copy_data;
                 LOG_WARNING(Render,
                             "unhandled IT_COPY_DATA src_sel = {}, dst_sel = {}, "
                             "count_sel = {}, wr_confirm = {}, engine_sel = {}",
@@ -840,6 +885,10 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                     break;
                 }
                 const PM4CmdRewind* rewind = reinterpret_cast<const PM4CmdRewind*>(header);
+                ++TessDiag::num_rewind;
+                if (!rewind->Valid()) {
+                    ++TessDiag::num_rewind_waits;
+                }
                 while (!rewind->Valid()) {
                     YIELD_GFX();
                 }
@@ -933,6 +982,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                     const VAddr dst_addr = strmout->DstAddress<VAddr>();
                     auto* memory = Core::Memory::Instance();
                     if (dst_addr && memory && memory->IsValidMapping(dst_addr, sizeof(offset))) {
+                        TessDiag::Log(dst_addr, sizeof(offset), TessDiag::Kind::Strmout);
                         std::memcpy(reinterpret_cast<void*>(dst_addr),
                                     &vgt_strmout_buffer_filled_size[buf_idx], sizeof(offset));
                     }
@@ -951,7 +1001,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                     LOG_WARNING(Render, "IT_COND_EXEC used a reserved command");
                 }
                 const auto skip = *cond_exec->Address() == false;
+                ++TessDiag::num_cond_exec;
                 if (skip) {
+                    ++TessDiag::num_cond_skip;
                     dcb = NextPacket(dcb,
                                      header->type3.NumWords() + 1 + cond_exec->exec_count.Value());
                     continue;
@@ -969,6 +1021,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
         }
     }
 
+    --TessDiag::depth;
     FIBER_EXIT;
 }
 
@@ -1113,6 +1166,10 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                 break;
             }
             const PM4CmdRewind* rewind = reinterpret_cast<const PM4CmdRewind*>(header);
+            ++TessDiag::num_rewind;
+            if (!rewind->Valid()) {
+                ++TessDiag::num_rewind_waits;
+            }
             while (!rewind->Valid()) {
                 YIELD_ASC(vqid);
             }
@@ -1129,6 +1186,8 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                              (set_data->reg_offset - 0x200);
                 std::memcpy(addr, header + 2, set_size);
             } else {
+                TessDiag::NoteShRegs(set_data->reg_offset.Value(), header->type3.NumWords() - 1,
+                                     reinterpret_cast<u64>(header), vqid + 1);
                 std::memcpy(&regs.reg_array[Regs::ShRegWordOffset + set_data->reg_offset],
                             header + 2, set_size);
             }
@@ -1193,6 +1252,8 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                 if (rasterizer) {
                     rasterizer->OnFence();
                 }
+                TessDiag::Log(reinterpret_cast<u64>(write_data->Address<void*>()), data_size,
+                              TessDiag::Kind::WriteData);
                 std::memcpy(write_data->Address<void*>(), write_data->data, data_size);
             } else {
                 UNREACHABLE();
@@ -1223,6 +1284,11 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             const auto* release_mem = reinterpret_cast<const PM4CmdReleaseMem*>(header);
             if (rasterizer) {
                 rasterizer->OnFence();
+            }
+            if (release_mem->data_sel.Value() != DataSelect::None &&
+                release_mem->data_sel.Value() != DataSelect::GdsMemStore) {
+                TessDiag::Log(release_mem->Address<VAddr>(), sizeof(u64),
+                              TessDiag::Kind::ReleaseMem);
             }
             release_mem->SignalFence(
                 [pipe_id = queue.pipe_id] {

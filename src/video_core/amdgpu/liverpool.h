@@ -89,6 +89,11 @@ public:
         return num_submits == 0;
     }
 
+    /// Test only: commands queued for the GPU thread; a guest thread may be waiting on one.
+    u32 NumPendingCommands() const {
+        return num_commands.load();
+    }
+
     void SetVoPort(Libraries::VideoOut::VideoOutPort* port) {
         vo_port = port;
     }
