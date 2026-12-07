@@ -3,7 +3,10 @@
 
 #pragma once
 
+#include <atomic>
 #include <bitset>
+#include <cstdio>
+#include <ctime>
 
 #include "common/types.h"
 #include "shader_recompiler/backend/bindings.h"
@@ -163,6 +166,17 @@ struct StageSpecialization {
             TessellationDataConstantBuffer tess_constants{};
             info->ReadTessConstantBuffer(tess_constants);
             runtime_info.InitFromTessConstants(tess_constants);
+            static std::atomic<int> tessdiag_zero{0};
+            if ((tess_constants.ls_stride == 0 || tess_constants.hs_cp_stride == 0) &&
+                tessdiag_zero.fetch_add(1) < 50) {
+                const u32* u = reinterpret_cast<const u32*>(&tess_constants);
+                std::fprintf(stderr,
+                             "TESSDIAG t=%ld key-zero pgm=%#llx stage=%u used=%x,%x,%x,%x,%x,%x,%x,"
+                             "%x,%x\n",
+                             long(std::time(nullptr)), (unsigned long long)info->pgm_hash,
+                             u32(info->sw_stage), u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7],
+                             u[8]);
+            }
         }
     }
 

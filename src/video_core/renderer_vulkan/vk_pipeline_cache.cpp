@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <cstdio>
+#include <ctime>
 #include <ranges>
 
 #include "common/hash.h"
@@ -690,6 +692,9 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
                                               Shader::Backend::Bindings& binding) {
     LOG_INFO(Render_Vulkan, "Compiling {} shader {:#x} {}", info.hw_stage, info.pgm_hash,
              perm_idx != 0 ? "(permutation)" : "");
+    std::fprintf(stderr, "SHDIAG t=%ld compile hwstage=%u pgm=%#llx perm=%zu\n",
+                 long(std::time(nullptr)), u32(info.hw_stage), (unsigned long long)info.pgm_hash,
+                 perm_idx);
     DumpShader(code, info.pgm_hash, info.hw_stage, perm_idx, "bin");
 
     const auto ir_program = Shader::TranslateProgram(code, pools, info, runtime_info, profile);

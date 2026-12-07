@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <cstdio>
+#include <cstring>
+#include <ctime>
 #include <unordered_map>
 #include "common/assert.h"
 #include "shader_recompiler/info.h"
@@ -726,6 +729,23 @@ void TessellationPreprocess(IR::Program& program, RuntimeInfo& runtime_info) {
     }
 
     ASSERT(info.tess_consts_dword_offset >= 0);
+
+    {
+        const auto buf =
+            info.ReadUdReg<AmdGpu::Buffer>(static_cast<u32>(info.tess_consts_ptr_base),
+                                           static_cast<u32>(info.tess_consts_dword_offset));
+        TessellationDataConstantBuffer again;
+        std::memcpy(&again, reinterpret_cast<const void*>(VAddr(buf.base_address)), sizeof(again));
+        const u32* u = reinterpret_cast<const u32*>(&tess_constants);
+        const u32* a = reinterpret_cast<const u32*>(&again);
+        std::fprintf(stderr,
+                     "TESSDIAG t=%ld compile pgm=%#llx stage=%u base=%#llx used=%x,%x,%x,%x,%x,%x,%x,%x,%x"
+                     " reread=%x,%x,%x,%x,%x,%x,%x,%x,%x\n",
+                     long(std::time(nullptr)), (unsigned long long)info.pgm_hash,
+                     u32(info.sw_stage), (unsigned long long)VAddr(buf.base_address), u[0], u[1],
+                     u[2], u[3], u[4], u[5], u[6], u[7], u[8], a[0], a[1], a[2], a[3], a[4], a[5],
+                     a[6], a[7], a[8]);
+    }
 
     TessConstantUseWalker walker;
 
