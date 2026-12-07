@@ -86,6 +86,10 @@ public:
     void OnSubmit();
     void OnFence();
 
+    /// Test only: prints the TESSDIAG2 lines for a draw whose tessellation constants read as zero.
+    void TessDiagKeyZero(const u32* user_data, s32 ptr_index, u32 dword_offset, u64 pgm_hash,
+                         u32 sw_stage);
+
     PipelineCache& GetPipelineCache() {
         return pipeline_cache;
     }

@@ -14,6 +14,7 @@
 #include "shader_recompiler/info.h"
 #include "shader_recompiler/profile.h"
 #include "video_core/amdgpu/pixel_format.h"
+#include "video_core/tess_diag.h"
 
 namespace Shader {
 
@@ -167,8 +168,9 @@ struct StageSpecialization {
             info->ReadTessConstantBuffer(tess_constants);
             runtime_info.InitFromTessConstants(tess_constants);
             static std::atomic<int> tessdiag_zero{0};
-            if ((tess_constants.ls_stride == 0 || tess_constants.hs_cp_stride == 0) &&
-                tessdiag_zero.fetch_add(1) < 50) {
+            const bool tessdiag_is_zero =
+                tess_constants.ls_stride == 0 || tess_constants.hs_cp_stride == 0;
+            if (tessdiag_is_zero && tessdiag_zero.fetch_add(1) < 50) {
                 const u32* u = reinterpret_cast<const u32*>(&tess_constants);
                 std::fprintf(stderr,
                              "TESSDIAG t=%ld key-zero pgm=%#llx stage=%u used=%x,%x,%x,%x,%x,%x,%x,"
@@ -176,6 +178,14 @@ struct StageSpecialization {
                              long(std::time(nullptr)), (unsigned long long)info->pgm_hash,
                              u32(info->sw_stage), u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7],
                              u[8]);
+            }
+            if (tessdiag_is_zero && TessDiag::on_key_zero) {
+                const u32 ptr_base = static_cast<u32>(info->tess_consts_ptr_base);
+                const s32 ptr_index =
+                    ptr_base == IR::NumScalarRegs ? -1 : static_cast<s32>(ptr_base);
+                TessDiag::on_key_zero(info->user_data.data(), ptr_index,
+                                      static_cast<u32>(info->tess_consts_dword_offset),
+                                      info->pgm_hash, static_cast<u32>(info->sw_stage));
             }
         }
     }

@@ -16,6 +16,7 @@
 #include "shader_recompiler/ir/pattern_matching.h"
 #include "shader_recompiler/ir/program.h"
 #include "shader_recompiler/runtime_info.h"
+#include "video_core/tess_diag.h"
 
 namespace Shader::Optimization {
 
@@ -745,6 +746,27 @@ void TessellationPreprocess(IR::Program& program, RuntimeInfo& runtime_info) {
                      u32(info.sw_stage), (unsigned long long)VAddr(buf.base_address), u[0], u[1],
                      u[2], u[3], u[4], u[5], u[6], u[7], u[8], a[0], a[1], a[2], a[3], a[4], a[5],
                      a[6], a[7], a[8]);
+        // Where the constants of every compiled set sit relative to the draw being parsed, to
+        // compare a zero set against.
+        const u64 diag_base = buf.base_address;
+        std::fprintf(stderr,
+                     "TESSDIAG2 compile-ctx pgm=%#llx base=%#llx seq=%u span=%#llx-%#llx "
+                     "cursor=%#llx base_off=%lld base_in_span=%d\n",
+                     (unsigned long long)info.pgm_hash, (unsigned long long)diag_base,
+                     TessDiag::submit_seq.load(std::memory_order_relaxed),
+                     (unsigned long long)TessDiag::span_start,
+                     (unsigned long long)TessDiag::span_end, (unsigned long long)TessDiag::cursor,
+                     static_cast<long long>(diag_base - TessDiag::cursor),
+                     int(diag_base >= TessDiag::span_start && diag_base < TessDiag::span_end));
+        // The first compile of a program reaches this before any StageSpecialization.
+        if ((tess_constants.ls_stride == 0 || tess_constants.hs_cp_stride == 0) &&
+            TessDiag::on_key_zero) {
+            const u32 ptr_base = static_cast<u32>(info.tess_consts_ptr_base);
+            const s32 ptr_index = ptr_base == IR::NumScalarRegs ? -1 : static_cast<s32>(ptr_base);
+            TessDiag::on_key_zero(info.user_data.data(), ptr_index,
+                                  static_cast<u32>(info.tess_consts_dword_offset), info.pgm_hash,
+                                  static_cast<u32>(info.sw_stage));
+        }
     }
 
     TessConstantUseWalker walker;
