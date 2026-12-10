@@ -185,6 +185,22 @@ struct StageSpecialization {
             TessellationDataConstantBuffer tess_constants{};
             info->ReadTessConstantBuffer(tess_constants);
             runtime_info.InitFromTessConstants(tess_constants);
+            if (info->sw_stage == SwStage::TessellationControl) {
+                // Test only: every tessellated draw goes into the ring of the TESSDIAG2 dump.
+                const u32 diag_ptr = static_cast<u32>(info->tess_consts_ptr_base);
+                const u32 diag_off = static_cast<u32>(info->tess_consts_dword_offset);
+                const u32* diag_table = info->user_data.data();
+                if (diag_ptr != IR::NumScalarRegs) {
+                    u64 diag_addr;
+                    std::memcpy(&diag_addr, &info->user_data[diag_ptr], sizeof(diag_addr));
+                    diag_table = reinterpret_cast<const u32*>(diag_addr & 0xFFFFFFFFFFFFULL);
+                }
+                const auto diag_vsharp = info->ReadUdReg<AmdGpu::Buffer>(diag_ptr, diag_off);
+                TessDiag::NoteTessDraw(info->pgm_hash,
+                                       reinterpret_cast<u64>(diag_table + diag_off),
+                                       diag_vsharp.base_address,
+                                       reinterpret_cast<const u32*>(&tess_constants));
+            }
             static std::atomic<int> tessdiag_zero{0};
             const char* const tessdiag_trigger =
                 TessDiag::StrideTrigger(tess_constants.ls_stride, tess_constants.hs_cp_stride);

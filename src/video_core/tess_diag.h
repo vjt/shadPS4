@@ -73,6 +73,22 @@ inline s64 Lag() noexcept {
     return static_cast<s64>(guest_frames.load(std::memory_order_relaxed) - cur_task_frame);
 }
 
+/// One tessellated draw as the GPU thread saw it: where the V# of its constants sits, where it
+/// points and what was there.
+struct TessDrawRec {
+    u64 frame;
+    u32 seq;
+    u64 cursor;
+    u64 hs;
+    u64 sharp;
+    u64 base;
+    std::array<u32, 9> consts;
+};
+/// The last 64 of them, printed in the TESSDIAG2 dump: was the same base read earlier in the
+/// frame, and what did it hold then. GPU thread only.
+inline std::array<TessDrawRec, 64> tess_ring{};
+inline u32 tess_ring_next{};
+
 // The lag of the tasks started since the last LAGDIAG line. GPU thread only.
 inline std::array<u32, 4> lag_hist{};
 inline u64 lag_max{};
@@ -176,6 +192,18 @@ constexpr const char* StrideTrigger(u32 ls_stride, u32 hs_cp_stride) {
 
 /// Set by the caller of on_key_zero right before the call; printed in the draw line.
 inline const char* key_trigger{"zero"};
+
+/// Records a tessellated draw in tess_ring. Called for the hull stage of every such draw.
+inline void NoteTessDraw(u64 hs, u64 sharp, u64 base, const u32* consts) noexcept {
+    TessDrawRec& rec = tess_ring[tess_ring_next++ % tess_ring.size()];
+    rec.frame = cur_task_frame;
+    rec.seq = submit_seq.load(std::memory_order_relaxed);
+    rec.cursor = cursor;
+    rec.hs = hs;
+    rec.sharp = sharp;
+    rec.base = base;
+    std::memcpy(rec.consts.data(), consts, sizeof(rec.consts));
+}
 
 /// One BADFMT line with the descriptor MapNumberConversion is about to assert on (SnormNz with a
 /// data format it has no conversion for) and the parse context, wherever the descriptor is used.

@@ -1461,6 +1461,21 @@ void Rasterizer::TessDiagKeyZero(const u32* user_data, s32 ptr_index, u32 dword_
                  ull(TessDiag::guest_frames.load(std::memory_order_relaxed)),
                  TessDiag::num_idle_busy.load(std::memory_order_relaxed));
 
+    // The tessellated draws before this one, oldest first: the same base earlier in the frame?
+    for (u32 i = 0; i < TessDiag::tess_ring.size(); ++i) {
+        const auto& rec = TessDiag::tess_ring[(TessDiag::tess_ring_next + i) %
+                                              TessDiag::tess_ring.size()];
+        if (rec.hs == 0) {
+            continue;
+        }
+        std::fprintf(stderr,
+                     "TESSDIAG2 ev=%u ring i=%u frame=%llu seq=%u cursor=%#llx hs=%#llx "
+                     "sharp=%#llx base=%#llx consts=%x,%x,%x,%x,%x,%x,%x,%x,%x\n",
+                     ev, i, ull(rec.frame), rec.seq, ull(rec.cursor), ull(rec.hs), ull(rec.sharp),
+                     ull(rec.base), rec.consts[0], rec.consts[1], rec.consts[2], rec.consts[3],
+                     rec.consts[4], rec.consts[5], rec.consts[6], rec.consts[7], rec.consts[8]);
+    }
+
     // c. The packets that last wrote the program registers and the registers leading to the V#.
     const auto print_reg = [&](const char* what, u32 index, s64 reg) {
         if (reg < 0 || reg >= s64(TessDiag::NumShRegs)) {
