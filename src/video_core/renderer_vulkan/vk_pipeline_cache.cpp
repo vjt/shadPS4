@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <ranges>
 
 #include "common/hash.h"
@@ -561,6 +563,33 @@ bool PipelineCache::RefreshGraphicsStages() {
     const auto& regs = liverpool->regs;
     auto& key = graphics_key;
     fetch_shader = nullptr;
+
+    // Test only: MILES_TESS_GARBAGE, see Shader::TessGarbage.
+    {
+        static const u32 period = [] {
+            const char* const env = std::getenv("MILES_TESS_GARBAGE");
+            return env ? static_cast<u32>(std::strtoul(env, nullptr, 10)) : 0u;
+        }();
+        static const bool zero = [] {
+            const char* const env = std::getenv("MILES_TESS_GARBAGE_ZERO");
+            return env && env[0] == '1';
+        }();
+        static u32 tess_draws = 0;
+        static u32 lines = 0;
+        const auto stages = regs.stage_enable.Stages();
+        const bool tess = stages == AmdGpu::ShaderStageEnable::VgtStages::LsHs ||
+                          stages == AmdGpu::ShaderStageEnable::VgtStages::LsHsEsGs;
+        Shader::TessGarbage::zero = zero;
+        Shader::TessGarbage::inject = period != 0 && tess && ++tess_draws % period == 0;
+        if (Shader::TessGarbage::inject && lines < 200) {
+            ++lines;
+            const bool has_hs = regs.hs_program.Address<u32*>() != nullptr;
+            const u64 hs_hash = has_hs ? AmdGpu::GetParams(regs.hs_program).hash : 0;
+            std::fprintf(stderr, "TESSGARBAGE n=%u tess_draw=%u hs=%#llx zero=%d\n", lines,
+                         tess_draws, static_cast<unsigned long long>(hs_hash),
+                         static_cast<int>(zero));
+        }
+    }
 
     Shader::Backend::Bindings binding{};
     const auto bind_stage = [&](HwStage stage_in, SwStage stage_out) -> bool {

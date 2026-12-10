@@ -3,9 +3,19 @@
 
 #pragma once
 
+#include <array>
 #include "common/types.h"
 
 namespace Shader {
+
+// Test only. MILES_TESS_GARBAGE=N: every N-th tessellated draw reads Mt44 (what run mt4-4 found
+// in memory) as its tessellation constants; with MILES_TESS_GARBAGE_ZERO=1 it reads zeros.
+namespace TessGarbage {
+inline constexpr std::array<u32, 9> Mt44 = {0x24a00000, 0x70e9c67f, 0x94e00fac, 0x00cfe000, 0,
+                                            0,          0,          0x14937d78, 0x1c600000};
+inline bool inject{}; ///< Set by PipelineCache::RefreshGraphicsStages for the draw it sets up
+inline bool zero{};
+} // namespace TessGarbage
 
 struct TessellationDataConstantBuffer {
     u32 ls_stride;
