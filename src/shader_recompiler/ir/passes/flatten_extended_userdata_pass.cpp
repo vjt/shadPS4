@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <cstdio>
 #include <unordered_map>
 #include <boost/container/flat_map.hpp>
 #include <queue>
@@ -113,6 +114,9 @@ static bool SrtWalkerSignalHandler(void* context, void* fault_address) {
 
     // Fill nops
     memset(code_patch + patch_size, 0x90, len - patch_size);
+
+    // Test only: from here on this load of the walker reads as zero, for every later draw.
+    std::fprintf(stderr, "SRTPATCH code=%p fault=%p\n", code, fault_address);
 
     LOG_WARNING(Render_Recompiler, "Patched SRT walker at {}, fault address {}", code,
                 fault_address);
