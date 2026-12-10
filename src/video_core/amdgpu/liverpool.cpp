@@ -409,6 +409,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, u64 diag_fr
         case 3:
             const u32 count = header->type3.NumWords();
             const PM4ItOpcode opcode = header->type3.opcode;
+            if (IsDrawOpcode(opcode)) {
+                ++TessDiag::frame_stats.draws;
+            }
             if ((header->raw & 1u) != 0 && IsDrawOpcode(opcode)) {
                 ++TessDiag::num_predicate_draws;
             }
@@ -578,6 +581,12 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, u64 diag_fr
             }
             case PM4ItOpcode::SetPredication: {
                 ++TessDiag::num_set_predication;
+                {
+                    // Test only: START_ADDR_LO[31:4] and START_ADDR_HI[7:0] of the packet.
+                    const u32* diag_dw = reinterpret_cast<const u32*>(header);
+                    TessDiag::NoteZpassReader((u64(diag_dw[2] & 0xffu) << 32) |
+                                              (diag_dw[1] & ~0xfu));
+                }
                 LOG_WARNING(Render, "Unimplemented IT_SET_PREDICATION");
                 break;
             }
@@ -845,6 +854,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, u64 diag_fr
                         u64* results = event->Address<u64*>();
                         TessDiag::Log(reinterpret_cast<u64>(results), u64(num_counter_pairs) * 16,
                                       TessDiag::Kind::ZpassDone);
+                        TessDiag::NoteZpass(reinterpret_cast<u64>(results), *results,
+                                            static_cast<u32>(num_counter_pairs),
+                                            pixel_counter | OcclusionCounterValidMask);
                         for (s32 i = 0; i < num_counter_pairs; ++i, results += 2) {
                             *results = pixel_counter | OcclusionCounterValidMask;
                         }
@@ -1113,6 +1125,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, u64 diag_fr
             }
             case PM4ItOpcode::CondExec: {
                 const auto* cond_exec = reinterpret_cast<const PM4CmdCondExec*>(header);
+                TessDiag::NoteZpassReader(reinterpret_cast<u64>(cond_exec->Address()));
                 if (cond_exec->command.Value() != 0) {
                     LOG_WARNING(Render, "IT_COND_EXEC used a reserved command");
                 }

@@ -137,6 +137,40 @@ inline FrameSum frame_sum{};
 inline u32 arena_lines{};
 inline std::chrono::steady_clock::time_point arena_printed{};
 
+/// Where the last occlusion counter dumps went and what was written there, by address.
+struct ZpassSlot {
+    u64 addr;
+    u64 value;
+};
+inline std::array<ZpassSlot, 64> zpass_slots{};
+
+/// A ZpassDone PixelPipeStatDump: before is what the slot held, written what goes into it. A
+/// slot that no longer holds what the dump before wrote was touched by the guest CPU.
+inline void NoteZpass(u64 addr, u64 before, u32 pairs, u64 written) noexcept {
+    FrameStats& s = frame_stats;
+    ++s.zpass;
+    s.zpass_addr = addr;
+    s.counter_pairs = pairs;
+    ZpassSlot& slot = zpass_slots[(addr >> 4) & 63];
+    if (slot.addr == addr) {
+        if (before == slot.value) {
+            ++s.zpass_kept;
+        } else {
+            ++s.zpass_rewritten;
+        }
+    }
+    slot.addr = addr;
+    slot.value = written;
+}
+
+/// A packet that makes the GPU read addr (SET_PREDICATION, COND_EXEC): is it a dump slot?
+inline void NoteZpassReader(u64 addr) noexcept {
+    const ZpassSlot& slot = zpass_slots[(addr >> 4) & 63];
+    if (slot.addr != 0 && addr >= slot.addr && addr < slot.addr + 16) {
+        ++frame_stats.zpass_readers;
+    }
+}
+
 /// A pointer the guest gave the GPU: a user data register pair written by SET_SH_REG, or the
 /// base of the tessellation constants.
 inline void NoteArenaPtr(u64 addr) noexcept {
