@@ -104,6 +104,8 @@ struct Info : InfoPersistent {
     std::span<const u32> user_data;
     std::vector<u32> flattened_ud_buf;
     PersistentSrtInfo srt_info;
+    /// Test only: source of every flatbuf dword the walker of this info writes.
+    std::vector<SrtDiagSrc> srt_diag;
 
     AttributeFlags loads{};
     AttributeFlags stores{};

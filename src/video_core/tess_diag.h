@@ -75,6 +75,9 @@ struct RegSource {
 
 inline constexpr u32 NumShRegs = 0x400;
 inline std::array<RegSource, NumShRegs> sh_source{};
+/// First SH register in Liverpool::regs.reg_array: a user data pointer minus this is the index
+/// of its register in sh_source.
+inline const u32* sh_reg_base{};
 
 inline void NoteShRegs(u32 reg_offset, u32 num_regs, u64 packet, u32 queue) noexcept {
     const u32 seq = submit_seq.load(std::memory_order_relaxed);

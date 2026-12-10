@@ -590,6 +590,30 @@ static inline void PopPtr(Xbyak::CodeGenerator& c) {
     c.pop(rdi);
 }
 
+// Test only: the pointers followed to reach the table being copied (-1 = offset only known at run
+// time), and where the sources of the flatbuf dwords are recorded.
+static std::vector<s64> g_diag_path;
+static std::vector<SrtDiagSrc>* g_diag_out = nullptr;
+
+static void DiagRecordSrc(u32 flat_off_dw, const IR::Value& src_off_dw) {
+    if (g_diag_out == nullptr) {
+        return;
+    }
+    SrtDiagSrc src{};
+    src.flat_off_dw = static_cast<u16>(flat_off_dw);
+    src.dynamic = !src_off_dw.IsImmediate() || g_diag_path.size() > src.path.size();
+    src.src_off_dw = src_off_dw.IsImmediate() ? src_off_dw.U32() : 0;
+    src.depth = static_cast<u8>(std::min<size_t>(g_diag_path.size(), src.path.size()));
+    for (size_t i = 0; i < src.depth; ++i) {
+        if (g_diag_path[i] < 0) {
+            src.dynamic = true;
+        } else {
+            src.path[i] = static_cast<u32>(g_diag_path[i]);
+        }
+    }
+    g_diag_out->push_back(src);
+}
+
 static void VisitPointer(const IR::Value& off_dw, IR::Inst* subtree, PassInfo& pass_info,
                          Xbyak::CodeGenerator& c) {
     if (subtree->GetOpcode() == IR::Opcode::ReadConst &&
@@ -605,6 +629,7 @@ static void VisitPointer(const IR::Value& off_dw, IR::Inst* subtree, PassInfo& p
     }
     PassInfo::PtrUserList* use_list = pass_info.GetUsesAsPointer(subtree);
     ASSERT(use_list);
+    g_diag_path.push_back(off_dw.IsImmediate() ? static_cast<s64>(off_dw.U32()) : -1);
 
     // First copy all the src data from this tree level
     // That way, all data that was contiguous in the guest SRT is also contiguous in the
@@ -645,6 +670,7 @@ static void VisitPointer(const IR::Value& off_dw, IR::Inst* subtree, PassInfo& p
             c.mov(r10d, dword[rdi + r10]);
         }
         c.mov(ptr[rsi + (pass_info.dst_off_dw << 2)], r10d);
+        DiagRecordSrc(pass_info.dst_off_dw, src_off_dw);
 
         SetFlatbufOffset(use, pass_info.dst_off_dw);
         pass_info.dst_off_dw++;
@@ -658,6 +684,7 @@ static void VisitPointer(const IR::Value& off_dw, IR::Inst* subtree, PassInfo& p
     }
 
     PopPtr(c);
+    g_diag_path.pop_back();
 }
 
 static void GenerateSrtProgram(Info& info, PassInfo& pass_info) {
@@ -680,9 +707,13 @@ static void GenerateSrtProgram(Info& info, PassInfo& pass_info) {
     pass_info.dst_off_dw = NUM_USER_DATA_REGS;
     ASSERT(pass_info.dst_off_dw == info.srt_info.flattened_bufsize_dw);
 
+    info.srt_diag.clear();
+    g_diag_path.clear();
+    g_diag_out = &info.srt_diag;
     for (const auto& [sgpr_base, root] : pass_info.srt_roots) {
         VisitPointer(IR::Value(static_cast<u32>(sgpr_base)), root, pass_info, c);
     }
+    g_diag_out = nullptr;
 
     c.ret();
     c.ready();

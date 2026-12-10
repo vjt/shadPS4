@@ -2,8 +2,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
+#include <cstring>
 #include <ctime>
+#include <limits>
 #include <ranges>
 
 #include "common/hash.h"
@@ -15,6 +18,7 @@
 #include "shader_recompiler/info.h"
 #include "shader_recompiler/recompiler.h"
 #include "shader_recompiler/runtime_info.h"
+#include "shader_recompiler/sharp_diag.h"
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/amdgpu/pixel_format.h"
 #include "video_core/cache_storage.h"
@@ -24,6 +28,7 @@
 #include "video_core/renderer_vulkan/vk_pipeline_serialization.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
+#include "video_core/tess_diag.h"
 
 namespace Vulkan {
 
@@ -723,6 +728,274 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
     return module;
 }
 
+// Test only: the SHKEY line of a new permutation, saying which members of the specialization set
+// it apart from the closest permutation its program already has.
+namespace {
+
+enum class KeyMember : u32 {
+    VsAttribs,
+    Runtime,
+    FetchShader,
+    Fmasks,
+    Start,
+    Buffer,
+    Image,
+    Sampler,
+};
+
+constexpr std::array<const char*, 8> KeyMemberNames = {
+    "vs_attribs", "runtime", "fetch", "fmasks", "start", "buf", "img", "samp",
+};
+
+struct KeyDiff {
+    KeyMember member;
+    u32 index;
+};
+using KeyDiffs = std::array<KeyDiff, 24>;
+
+/// The members StageSpecialization::operator== compares, in its order and by its rules, with
+/// stored on the left and the new specialization on the right. Returns how many differ.
+u32 CollectKeyDiffs(const Shader::StageSpecialization& stored,
+                    const Shader::StageSpecialization& fresh, KeyDiffs& out) {
+    u32 count = 0;
+    const auto add = [&](KeyMember member, u32 index) {
+        if (count < out.size()) {
+            out[count] = KeyDiff{member, index};
+        }
+        ++count;
+    };
+    if (stored.vs_attribs != fresh.vs_attribs) {
+        add(KeyMember::VsAttribs, 0);
+    }
+    if (stored.runtime_info != fresh.runtime_info) {
+        add(KeyMember::Runtime, 0);
+    }
+    if (stored.fetch_shader_data != fresh.fetch_shader_data) {
+        add(KeyMember::FetchShader, 0);
+    }
+    if (stored.fmasks != fresh.fmasks) {
+        add(KeyMember::Fmasks, 0);
+    }
+    if (stored.buffers.empty() && stored.images.empty() && stored.samplers.empty()) {
+        return count;
+    }
+    if (stored.start != fresh.start) {
+        add(KeyMember::Start, 0);
+    }
+    u32 binding = 0;
+    for (u32 i = 0; i < stored.buffers.size(); ++i) {
+        const bool present = fresh.bitset[binding++];
+        if (present && i < fresh.buffers.size() && stored.buffers[i] != fresh.buffers[i]) {
+            add(KeyMember::Buffer, i);
+        }
+    }
+    for (u32 i = 0; i < stored.images.size(); ++i) {
+        const bool present = fresh.bitset[binding++];
+        if (present && i < fresh.images.size() && stored.images[i] != fresh.images[i]) {
+            add(KeyMember::Image, i);
+        }
+    }
+    for (u32 i = 0; i < stored.samplers.size(); ++i) {
+        if (i < fresh.samplers.size() && stored.samplers[i] != fresh.samplers[i]) {
+            add(KeyMember::Sampler, i);
+        }
+    }
+    return count;
+}
+
+void AddRuntimeDiff(Shader::SharpDiag::Line& line, const Shader::RuntimeInfo& a,
+                    const Shader::RuntimeInfo& b) {
+    const char* part = "hw";
+    if (a.hw_stage != b.hw_stage || a.sw_stage != b.sw_stage) {
+        part = "stage";
+    } else if (!(a.props == b.props)) {
+        part = "props";
+    } else if (!a.HasSameSwInfo(b.sw)) {
+        part = "sw";
+    }
+    // The first byte that differs; Initialize() zeroes the whole struct, padding included.
+    const u8* pa = reinterpret_cast<const u8*>(&a);
+    const u8* pb = reinterpret_cast<const u8*>(&b);
+    const size_t size = sizeof(Shader::RuntimeInfo);
+    size_t off = 0;
+    while (off < size && pa[off] == pb[off]) {
+        ++off;
+    }
+    line.Add(" rt_part=%s rt_off=%zu sw_at=%zu hw_at=%zu", part, off,
+             static_cast<size_t>(reinterpret_cast<const u8*>(&a.sw) - pa),
+             static_cast<size_t>(reinterpret_cast<const u8*>(&a.hw) - pa));
+    if (off < size) {
+        const size_t begin = off & ~size_t(3);
+        const size_t end = std::min(begin + 16, size);
+        line.Add(" old_bytes=");
+        for (size_t i = begin; i < end; ++i) {
+            line.Add("%02x", pa[i]);
+        }
+        line.Add(" new_bytes=");
+        for (size_t i = begin; i < end; ++i) {
+            line.Add("%02x", pb[i]);
+        }
+    }
+    if (a.sw_stage == Shader::SwStage::Vertex && b.sw_stage == Shader::SwStage::Vertex) {
+        const auto& x = a.sw.vs;
+        const auto& y = b.sw.vs;
+        line.Add(" step_rate=%u,%u/%u,%u sgpr=%u,%u/%u,%u indirect=%d/%d tess_emul=%d/%d",
+                 x.step_rate_0, x.step_rate_1, y.step_rate_0, y.step_rate_1,
+                 u32(x.vertex_sgpr_offset), u32(x.instance_sgpr_offset), u32(y.vertex_sgpr_offset),
+                 u32(y.instance_sgpr_offset), int(x.is_indirect), int(y.is_indirect),
+                 int(x.tess_emulated_primitive), int(y.tess_emulated_primitive));
+    }
+    if (a.hw_stage == HwStage::Vertex && b.hw_stage == HwStage::Vertex) {
+        const auto& x = a.hw.vs;
+        const auto& y = b.hw.vs;
+        line.Add(" num_outputs=%u/%u outputs_same=%d depth01=%d/%d clip_disable=%d/%d ucp=%#x/%#x",
+                 x.num_outputs, y.num_outputs, int(x.outputs == y.outputs),
+                 int(x.emulate_depth_negative_one_to_one), int(y.emulate_depth_negative_one_to_one),
+                 int(x.clip_disable), int(y.clip_disable), x.user_clip_plane_mask,
+                 y.user_clip_plane_mask);
+    }
+    if (a.hw_stage == HwStage::Fragment && b.hw_stage == HwStage::Fragment) {
+        const auto& x = a.hw.fs;
+        const auto& y = b.hw.fs;
+        u32 en_x = 0, en_y = 0, addr_x = 0, addr_y = 0;
+        std::memcpy(&en_x, &x.en_flags, sizeof(en_x));
+        std::memcpy(&en_y, &y.en_flags, sizeof(en_y));
+        std::memcpy(&addr_x, &x.addr_flags, sizeof(addr_x));
+        std::memcpy(&addr_y, &y.addr_flags, sizeof(addr_y));
+        line.Add(" ps_en=%#x/%#x ps_addr=%#x/%#x num_inputs=%u/%u inputs_same=%d", en_x, en_y,
+                 addr_x, addr_y, x.num_inputs, y.num_inputs, int(x.inputs == y.inputs));
+        for (u32 i = 0; i < Shader::MaxColorBuffers; ++i) {
+            if (x.color_buffers[i] == y.color_buffers[i]) {
+                continue;
+            }
+            u32 cb_x = 0, cb_y = 0;
+            std::memcpy(&cb_x, &x.color_buffers[i], sizeof(cb_x));
+            std::memcpy(&cb_y, &y.color_buffers[i], sizeof(cb_y));
+            line.Add(" cb[%u]=%#x/%#x", i, cb_x, cb_y);
+            break;
+        }
+    }
+}
+
+void ShKeyDiag(const Program& program, const Shader::Info& info,
+               const Shader::StageSpecialization& spec, size_t perm_idx) {
+    using ull = unsigned long long;
+    KeyDiffs best{};
+    u32 best_count = std::numeric_limits<u32>::max();
+    size_t best_idx = 0;
+    for (size_t i = 0; i < program.modules.size(); ++i) {
+        const auto& stored = program.modules[i].spec;
+        if (!stored.Valid()) {
+            continue;
+        }
+        KeyDiffs diffs{};
+        const u32 count = CollectKeyDiffs(stored, spec, diffs);
+        if (count < best_count) {
+            best = diffs;
+            best_count = count;
+            best_idx = i;
+        }
+    }
+    if (best_count == std::numeric_limits<u32>::max()) {
+        return;
+    }
+    const auto& old = program.modules[best_idx].spec;
+    const u32 listed = std::min<u32>(best_count, static_cast<u32>(best.size()));
+    const u32 id = Shader::SharpDiag::next_id.fetch_add(1, std::memory_order_relaxed) + 1;
+
+    Shader::SharpDiag::Line line;
+    line.Add("SHKEY id=%u t=%ld pgm=%#llx hwstage=%u perm=%zu closest=%zu ndiff=%u diffs=", id,
+             long(std::time(nullptr)), ull(info.pgm_hash), u32(info.hw_stage), perm_idx, best_idx,
+             best_count);
+    if (listed == 0) {
+        line.Add("none");
+    }
+    for (u32 i = 0; i < listed; ++i) {
+        line.Add("%s%s[%u]", i != 0 ? "," : "", KeyMemberNames[static_cast<u32>(best[i].member)],
+                 best[i].index);
+    }
+    line.Add(" seq=%u clear_seq=%u depth=%u cursor=%#llx hdr=%#x span=%#llx-%#llx",
+             TessDiag::submit_seq.load(std::memory_order_relaxed), TessDiag::clear_state_seq,
+             TessDiag::depth, ull(TessDiag::cursor), TessDiag::cur_header,
+             ull(TessDiag::span_start), ull(TessDiag::span_end));
+
+    // Old and new value of the first member that differs.
+    if (listed != 0) {
+        const u32 idx = best[0].index;
+        switch (best[0].member) {
+        case KeyMember::Runtime:
+            AddRuntimeDiff(line, old.runtime_info, spec.runtime_info);
+            break;
+        case KeyMember::Start:
+            line.Add(" start=%u,%u/%u,%u", old.start.unified, old.start.buffer, spec.start.unified,
+                     spec.start.buffer);
+            break;
+        case KeyMember::Buffer:
+            if (idx < old.buffers.size() && idx < spec.buffers.size()) {
+                const auto& x = old.buffers[idx];
+                const auto& y = spec.buffers[idx];
+                line.Add(" old=stride:%u,fmt:%u,swz:%u,df:%u,nf:%u,ds:%#x,nc:%u,is:%u,es:%u",
+                         u32(x.stride), u32(x.is_formatted), u32(x.swizzle_enable),
+                         u32(x.data_format), u32(x.num_format), u32(x.dst_sel.raw),
+                         u32(x.num_conversion), u32(x.index_stride), u32(x.element_size));
+                line.Add(" new=stride:%u,fmt:%u,swz:%u,df:%u,nf:%u,ds:%#x,nc:%u,is:%u,es:%u",
+                         u32(y.stride), u32(y.is_formatted), u32(y.swizzle_enable),
+                         u32(y.data_format), u32(y.num_format), u32(y.dst_sel.raw),
+                         u32(y.num_conversion), u32(y.index_stride), u32(y.element_size));
+            }
+            break;
+        case KeyMember::Image:
+            if (idx < old.images.size() && idx < spec.images.size()) {
+                const auto& x = old.images[idx];
+                const auto& y = spec.images[idx];
+                line.Add(" old=type:%u,int:%d,stor:%d,srgb:%d,df:%u,ds:%#x,nc:%u,nb:%u",
+                         u32(x.type), int(x.is_integer), int(x.is_storage), int(x.is_srgb),
+                         u32(x.data_format), u32(x.dst_sel.raw), u32(x.num_conversion),
+                         x.num_bindings);
+                line.Add(" new=type:%u,int:%d,stor:%d,srgb:%d,df:%u,ds:%#x,nc:%u,nb:%u",
+                         u32(y.type), int(y.is_integer), int(y.is_storage), int(y.is_srgb),
+                         u32(y.data_format), u32(y.dst_sel.raw), u32(y.num_conversion),
+                         y.num_bindings);
+            }
+            break;
+        case KeyMember::Sampler:
+            if (idx < old.samplers.size() && idx < spec.samplers.size()) {
+                const auto& x = old.samplers[idx];
+                const auto& y = spec.samplers[idx];
+                line.Add(" old=unnorm:%u,degamma:%u new=unnorm:%u,degamma:%u",
+                         u32(x.force_unnormalized), u32(x.force_degamma),
+                         u32(y.force_unnormalized), u32(y.force_degamma));
+            }
+            break;
+        default:
+            break;
+        }
+    }
+    line.Flush();
+
+    // The first sharp that differs: where it was read from.
+    for (u32 i = 0; i < listed; ++i) {
+        const u32 idx = best[i].index;
+        if (best[i].member == KeyMember::Buffer && idx < info.buffers.size()) {
+            Shader::SharpDiag::DumpSharp("SHKEY", id, info, "buf", idx,
+                                         info.buffers[idx].sharp_fetch, false);
+            break;
+        }
+        if (best[i].member == KeyMember::Image && idx < info.images.size()) {
+            Shader::SharpDiag::DumpSharp("SHKEY", id, info, "img", idx,
+                                         info.images[idx].sharp_fetch, false);
+            break;
+        }
+        if (best[i].member == KeyMember::Sampler && idx < info.samplers.size()) {
+            Shader::SharpDiag::DumpSharp("SHKEY", id, info, "samp", idx,
+                                         info.samplers[idx].sharp_fetch, false);
+            break;
+        }
+    }
+}
+
+} // namespace
+
 PipelineCache::Result PipelineCache::GetProgram(HwStage hw_stage, SwStage sw_stage,
                                                 const Shader::ShaderParams& params,
                                                 Shader::Backend::Bindings& binding) {
@@ -758,6 +1031,7 @@ PipelineCache::Result PipelineCache::GetProgram(HwStage hw_stage, SwStage sw_sta
 
     const auto it = std::ranges::find(program->modules, spec, &Program::Module::spec);
     if (it == program->modules.end()) {
+        ShKeyDiag(*program, info, spec, perm_idx);
         auto new_info = Shader::Info(hw_stage, sw_stage, params);
         module = CompileModule(new_info, runtime_info, params.code, perm_idx, binding);
 
