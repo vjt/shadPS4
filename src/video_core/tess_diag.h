@@ -89,6 +89,142 @@ struct TessDrawRec {
 inline std::array<TessDrawRec, 64> tess_ring{};
 inline u32 tess_ring_next{};
 
+// Miles Morales keeps the per-draw tables and constants of a frame in one of two 8 MiB blocks,
+// back to back, alternating every frame. Fixed addresses: a test build for that game.
+inline constexpr u64 ArenaBase = 0x14810e0000ULL;
+inline constexpr u64 ArenaBlock = 8ULL << 20;
+inline constexpr u64 ArenaHigh = 6ULL << 20;    ///< "High in the block"
+inline constexpr u64 ArenaLow = 2ULL << 20;     ///< "Near its start"
+inline constexpr u64 ArenaNotable = 15ULL << 19; ///< 7.5 MiB: a frame this full gets its own line
+
+/// What the GPU thread saw of one guest frame. GPU thread only.
+struct FrameStats {
+    std::array<u64, 2> max_off{};  ///< Highest table pointer or constants base in each block
+    std::array<u64, 2> task_max{}; ///< The same within the task being run
+    u32 tables{};                  ///< Pointers into the blocks
+    /// Pointers near the start of a block written by a task that had already gone high in it:
+    /// one job fills a DCB with growing addresses, so this is the allocator starting over.
+    u32 wrap_in_task{};
+    u64 wrap_addr{};
+    /// The same across the tasks of the frame. Weaker: DCB order is not allocation order.
+    u32 low_after_high{};
+    u32 draws{};
+    u32 zpass{};           ///< ZpassDone PixelPipeStatDump events
+    u32 zpass_rewritten{}; ///< Dumps whose slot no longer held what the dump before wrote there
+    u32 zpass_kept{};      ///< Dumps whose slot still held it
+    u32 zpass_readers{};   ///< SET_PREDICATION and COND_EXEC packets pointing at a dump slot
+    u64 zpass_addr{};
+    u32 counter_pairs{};
+};
+inline FrameStats frame_stats{};
+
+/// The frames since the last ARENADIAG sum line.
+struct FrameSum {
+    u32 frames{};
+    u32 notable{};
+    u32 wrap_frames{};
+    u64 max_off{};
+    u32 draws_min{~0u};
+    u32 draws_max{};
+    u64 draws_total{};
+    u32 zpass_max{};
+    u64 zpass_total{};
+    u64 zpass_rewritten{};
+    u64 zpass_kept{};
+    u64 zpass_readers{};
+};
+inline FrameSum frame_sum{};
+inline u32 arena_lines{};
+inline std::chrono::steady_clock::time_point arena_printed{};
+
+/// A pointer the guest gave the GPU: a user data register pair written by SET_SH_REG, or the
+/// base of the tessellation constants.
+inline void NoteArenaPtr(u64 addr) noexcept {
+    if (addr < ArenaBase || addr >= ArenaBase + 2 * ArenaBlock) {
+        return;
+    }
+    const u64 rel = addr - ArenaBase;
+    const u32 block = rel >= ArenaBlock ? 1 : 0;
+    const u64 off = rel - block * ArenaBlock;
+    FrameStats& s = frame_stats;
+    ++s.tables;
+    if (off < ArenaLow) {
+        if (s.task_max[block] >= ArenaHigh) {
+            ++s.wrap_in_task;
+            s.wrap_addr = addr;
+        } else if (s.max_off[block] >= ArenaHigh) {
+            ++s.low_after_high;
+        }
+    }
+    if (off > s.task_max[block]) {
+        s.task_max[block] = off;
+    }
+    if (off > s.max_off[block]) {
+        s.max_off[block] = off;
+    }
+}
+
+/// Called at the start of every top level graphics task: closes the guest frame when the task
+/// belongs to a new one. Prints ARENADIAG frame for a frame that wrapped or filled a block past
+/// 7.5 MiB (first 200), and ARENADIAG sum every 10 s.
+inline void EndFrameIfNew(u64 task_frame) {
+    FrameStats& s = frame_stats;
+    s.task_max = {};
+    if (task_frame == cur_task_frame) {
+        return;
+    }
+    FrameSum& sum = frame_sum;
+    const u64 max_off = s.max_off[0] > s.max_off[1] ? s.max_off[0] : s.max_off[1];
+    const bool notable = s.wrap_in_task != 0 || max_off >= ArenaNotable;
+    ++sum.frames;
+    sum.notable += notable ? 1 : 0;
+    sum.wrap_frames += s.wrap_in_task != 0 ? 1 : 0;
+    if (max_off > sum.max_off) {
+        sum.max_off = max_off;
+    }
+    if (s.draws < sum.draws_min) {
+        sum.draws_min = s.draws;
+    }
+    if (s.draws > sum.draws_max) {
+        sum.draws_max = s.draws;
+    }
+    sum.draws_total += s.draws;
+    if (s.zpass > sum.zpass_max) {
+        sum.zpass_max = s.zpass;
+    }
+    sum.zpass_total += s.zpass;
+    sum.zpass_rewritten += s.zpass_rewritten;
+    sum.zpass_kept += s.zpass_kept;
+    sum.zpass_readers += s.zpass_readers;
+    using ull = unsigned long long;
+    if (notable && arena_lines < 200) {
+        ++arena_lines;
+        std::fprintf(stderr,
+                     "ARENADIAG frame=%llu max_a_kb=%llu max_b_kb=%llu tables=%u wrap_in_task=%u "
+                     "wrap_addr=%#llx low_after_high=%u draws=%u zpass=%u zpass_rewritten=%u "
+                     "zpass_kept=%u zpass_readers=%u zpass_addr=%#llx counter_pairs=%u\n",
+                     ull(cur_task_frame), ull(s.max_off[0] >> 10), ull(s.max_off[1] >> 10),
+                     s.tables, s.wrap_in_task, ull(s.wrap_addr), s.low_after_high, s.draws,
+                     s.zpass, s.zpass_rewritten, s.zpass_kept, s.zpass_readers, ull(s.zpass_addr),
+                     s.counter_pairs);
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now - arena_printed >= std::chrono::seconds(10)) {
+        arena_printed = now;
+        std::fprintf(stderr,
+                     "ARENADIAG sum t=%ld frames=%u notable=%u wrap_frames=%u max_off_kb=%llu "
+                     "draws_min=%u draws_avg=%llu draws_max=%u zpass_frame_max=%u zpass=%llu "
+                     "zpass_rewritten=%llu zpass_kept=%llu zpass_readers=%llu\n",
+                     static_cast<long>(std::time(nullptr)), sum.frames, sum.notable,
+                     sum.wrap_frames, ull(sum.max_off >> 10), sum.draws_min,
+                     ull(sum.draws_total / sum.frames), sum.draws_max, sum.zpass_max,
+                     ull(sum.zpass_total), ull(sum.zpass_rewritten), ull(sum.zpass_kept),
+                     ull(sum.zpass_readers));
+        sum = FrameSum{};
+    }
+    s = FrameStats{};
+}
+
 // The lag of the tasks started since the last LAGDIAG line. GPU thread only.
 inline std::array<u32, 4> lag_hist{};
 inline u64 lag_max{};
@@ -99,6 +235,7 @@ inline std::chrono::steady_clock::time_point lag_printed{};
 /// task_frame. Every 10 s prints LAGDIAG: how many tasks started at lag 0, 1, 2 and 3 or more,
 /// the largest lag, and the running count of IDLEDIAG events.
 inline void NoteTaskStart(u64 task_frame) {
+    EndFrameIfNew(task_frame);
     cur_task_frame = task_frame;
     const u64 lag = guest_frames.load(std::memory_order_relaxed) - task_frame;
     ++lag_hist[lag < 3 ? lag : 3];
@@ -203,6 +340,7 @@ inline void NoteTessDraw(u64 hs, u64 sharp, u64 base, const u32* consts) noexcep
     rec.sharp = sharp;
     rec.base = base;
     std::memcpy(rec.consts.data(), consts, sizeof(rec.consts));
+    NoteArenaPtr(base);
 }
 
 /// One BADFMT line with the descriptor MapNumberConversion is about to assert on (SnormNz with a

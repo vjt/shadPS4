@@ -558,6 +558,13 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, u64 diag_fr
                 } else {
                     TessDiag::NoteShRegs(set_data->reg_offset.Value(), count - 1,
                                          reinterpret_cast<u64>(header), 0);
+                    // Test only: every pair of dwords written may be a table pointer.
+                    const u32* diag_values = reinterpret_cast<const u32*>(header + 2);
+                    for (u32 i = 0; i + 2 < count; ++i) {
+                        u64 diag_ptr;
+                        std::memcpy(&diag_ptr, diag_values + i, sizeof(diag_ptr));
+                        TessDiag::NoteArenaPtr(diag_ptr & 0xFFFFFFFFFFFFULL);
+                    }
                     std::memcpy(&regs.reg_array[Regs::ShRegWordOffset + set_data->reg_offset],
                                 header + 2, set_size);
                 }
