@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -105,7 +106,7 @@ inline bool SafeRead(u64 addr, void* out, size_t size) noexcept {
 /// stops at guest code) and those up the frame pointer chain of the interrupted code.
 inline void Handler(int, siginfo_t*, void* raw_context) {
     const int saved_errno = errno;
-    char line[1536];
+    char line[2048];
     const size_t cap = sizeof(line);
     size_t pos = 0;
     pos = PutStr(line, pos, cap, "BURSTBT ev=");
@@ -129,8 +130,8 @@ inline void Handler(int, siginfo_t*, void* raw_context) {
     static_cast<void>(raw_context);
 #endif
 
-    void* frames[32];
-    const int num_frames = backtrace(frames, 32);
+    void* frames[64];
+    const int num_frames = backtrace(frames, 64);
     pos = PutStr(line, pos, cap, " bt=");
     for (int i = 0; i < num_frames; ++i) {
         if (i != 0) {
@@ -223,6 +224,32 @@ inline int FirstObject(struct dl_phdr_info* info, size_t, void* data) {
     return 1;
 }
 
+/// One BURSTLIB line per loaded object with the range its segments cover: a return address of
+/// BURSTBT inside start-end belongs to that object, at offset address - base.
+inline int PrintObject(struct dl_phdr_info* info, size_t, void*) {
+    u64 low = ~0ULL;
+    u64 high = 0;
+    for (int i = 0; i < info->dlpi_phnum; ++i) {
+        const ElfW(Phdr)& phdr = info->dlpi_phdr[i];
+        if (phdr.p_type != PT_LOAD) {
+            continue;
+        }
+        low = std::min<u64>(low, static_cast<u64>(phdr.p_vaddr));
+        high = std::max<u64>(high, static_cast<u64>(phdr.p_vaddr) + static_cast<u64>(phdr.p_memsz));
+    }
+    if (high == 0) {
+        low = 0;
+    }
+    const u64 base = static_cast<u64>(info->dlpi_addr);
+    const bool named = info->dlpi_name != nullptr && info->dlpi_name[0] != 0;
+    std::fprintf(stderr, "BURSTLIB base=%#llx start=%#llx end=%#llx name=%s\n",
+                 static_cast<unsigned long long>(base),
+                 static_cast<unsigned long long>(base + low),
+                 static_cast<unsigned long long>(base + high),
+                 named ? info->dlpi_name : "(executable)");
+    return 0;
+}
+
 inline void Run(AmdGpu::Liverpool* liverpool) {
     // The first call loads the unwinder: do it outside of any signal handler.
     void* warm_up[4];
@@ -297,6 +324,11 @@ inline void Run(AmdGpu::Liverpool* liverpool) {
                 }
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(RoundMs));
+        }
+        // Once, after the rounds so they are not delayed: where every object is loaded, the
+        // driver included.
+        if (events == 1) {
+            dl_iterate_phdr(PrintObject, nullptr);
         }
         // The growth during the rounds belongs to this event.
         last = ReadRssAnonKb();
