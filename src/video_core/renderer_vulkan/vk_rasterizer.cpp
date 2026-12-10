@@ -13,6 +13,7 @@
 #include "core/memory/kernel.h"
 #include "shader_recompiler/resource.h"
 #include "shader_recompiler/runtime_info.h"
+#include "shader_recompiler/sharp_diag.h"
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/buffer_cache/buffer_cache.h"
@@ -1573,6 +1574,32 @@ void Rasterizer::TessDiagKeyZero(const u32* user_data, s32 ptr_index, u32 dword_
                          "TESSDIAG2 ev=%u dump %#llx: %08x %08x %08x %08x %08x %08x %08x %08x\n",
                          ev, ull(start + i * sizeof(u32)), w[0], w[1], w[2], w[3], w[4], w[5], w[6],
                          w[7]);
+        }
+    }
+
+    // The same around the V# itself: is the table that holds it a recycled region too? 32 dwords
+    // before it and 32 from it, so the V# opens the fifth line. Read without faulting; a line
+    // that cannot be read says so.
+    if (sharp_guest) {
+        const u64 start = sharp - 32 * sizeof(u32);
+        for (u32 i = 0; i < 64; i += 8) {
+            const u64 addr = start + i * sizeof(u32);
+            std::array<u32, 8> w{};
+            if (!Shader::SharpDiag::SafeRead(addr, w.data(), sizeof(w))) {
+                std::fprintf(stderr, "TESSDIAG2 ev=%u vdump %#llx: unreadable\n", ev, ull(addr));
+                continue;
+            }
+            std::fprintf(stderr,
+                         "TESSDIAG2 ev=%u vdump %#llx: %08x %08x %08x %08x %08x %08x %08x %08x\n",
+                         ev, ull(addr), w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+        }
+    } else {
+        // The V# sits in the user data registers: print the 16 of the stage.
+        for (u32 i = 0; i < 16; i += 8) {
+            std::fprintf(stderr,
+                         "TESSDIAG2 ev=%u vdump ud[%u]: %08x %08x %08x %08x %08x %08x %08x %08x\n",
+                         ev, i, user_data[i], user_data[i + 1], user_data[i + 2], user_data[i + 3],
+                         user_data[i + 4], user_data[i + 5], user_data[i + 6], user_data[i + 7]);
         }
     }
 
