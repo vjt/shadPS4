@@ -132,6 +132,7 @@ struct FrameStats {
     u32 counter_pairs{};
     u32 checked{}; ///< Pointers compared with what the guest submitted, see OvwCheck
     u32 ovw{};     ///< Those whose 64 bytes had changed
+    u32 ovw_head{}; ///< Those whose first 16 bytes had: no table is shorter, it is not a neighbour
     u32 desync{};  ///< Tasks whose pointers stopped matching the submitted DCB
     u32 tess{};    ///< Tessellated draws
     u64 tess_min{~0ULL}; ///< Lowest and highest offset of their constants in the block
@@ -162,6 +163,7 @@ struct FrameSum {
     u64 zpass_readers{};
     u64 checked{};
     u64 ovw{};
+    u64 ovw_head{};
     u64 desync{};
     u64 tess{};
     u64 tess_low_late{};
@@ -189,6 +191,7 @@ struct TaskStat {
     u32 snaps{};        ///< Pointers SubmitGfx found in the DCB
     u32 checked{};      ///< Pointers ProcessGraphics compared with them
     u32 ovw{};          ///< Those whose 64 bytes had changed
+    u32 ovw_head{};     ///< Those whose first 16 bytes had
     u32 desync{};       ///< 1 when the pointers stopped matching the submitted DCB
     u64 color{};        ///< Color target 0 and depth target when the task ended
     u32 color_w{};
@@ -328,13 +331,14 @@ inline void PrintTasks(const char* why) {
                      "ARENATASK frame=%llu why=%s i=%u n=%u seq=%u dcb=%#llx dwords=%u lag=%lld "
                      "draws=%u tess=%u tess_low_late=%u tables=%u blk=%s ptr_min_kb=%llu "
                      "ptr_max_kb=%llu low_late=%u "
-                     "snaps=%u checked=%u ovw=%u desync=%u color=%#llx:%ux%u depth=%#llx:%ux%u\n",
+                     "snaps=%u checked=%u ovw=%u ovw_head=%u desync=%u color=%#llx:%ux%u "
+                     "depth=%#llx:%ux%u\n",
                      ull(cur_task_frame), why, i, frame_task_count, t.seq, ull(t.dcb), t.dwords,
                      static_cast<long long>(t.lag), t.draws, t.tess, t.tess_low_late, t.tables,
                      BlockNames[t.blocks & 3],
                      ull(t.tables != 0 ? t.ptr_min >> 10 : 0), ull(t.ptr_max >> 10), t.low_late,
-                     t.snaps, t.checked, t.ovw, t.desync, ull(t.color), t.color_w, t.color_h,
-                     ull(t.depth), t.depth_w, t.depth_h);
+                     t.snaps, t.checked, t.ovw, t.ovw_head, t.desync, ull(t.color), t.color_w,
+                     t.color_h, ull(t.depth), t.depth_w, t.depth_h);
     }
 }
 
@@ -351,7 +355,7 @@ inline void EndFrameIfNew(u64 task_frame) {
     FrameSum& sum = frame_sum;
     const u64 max_off = s.max_off[0] > s.max_off[1] ? s.max_off[0] : s.max_off[1];
     const bool notable =
-        s.wrap_in_task != 0 || max_off >= ArenaNotable || s.ovw != 0 || s.tess_chg != 0;
+        s.wrap_in_task != 0 || max_off >= ArenaNotable || s.ovw_head != 0 || s.tess_chg != 0;
     ++sum.frames;
     sum.notable += notable ? 1 : 0;
     sum.wrap_frames += s.wrap_in_task != 0 ? 1 : 0;
@@ -376,6 +380,7 @@ inline void EndFrameIfNew(u64 task_frame) {
     sum.zpass_readers += s.zpass_readers;
     sum.checked += s.checked;
     sum.ovw += s.ovw;
+    sum.ovw_head += s.ovw_head;
     sum.desync += s.desync;
     sum.tess += s.tess;
     sum.tess_low_late += s.tess_low_late;
@@ -388,13 +393,13 @@ inline void EndFrameIfNew(u64 task_frame) {
                      "wrap_addr=%#llx low_after_high=%u draws=%u zpass=%u zpass_begin=%u "
                      "zpass_end=%u zpass_first=%u zpass_kept=%u zpass_zeroed=%u zpass_other=%u "
                      "zpass_readers=%u zpass_addr=%#llx counter_pairs=%u "
-                     "checked=%u ovw=%u desync=%u tess=%u tess_min_kb=%llu tess_max_kb=%llu "
-                     "tess_out=%u tess_low_late=%u tess_chg=%u\n",
+                     "checked=%u ovw=%u ovw_head=%u desync=%u tess=%u tess_min_kb=%llu "
+                     "tess_max_kb=%llu tess_out=%u tess_low_late=%u tess_chg=%u\n",
                      ull(cur_task_frame), ull(s.max_off[0] >> 10), ull(s.max_off[1] >> 10),
                      s.tables, s.wrap_in_task, ull(s.wrap_addr), s.low_after_high, s.draws,
                      s.zpass, s.zpass_begin, s.zpass_end, s.zpass_first, s.zpass_kept,
                      s.zpass_zeroed, s.zpass_other, s.zpass_readers, ull(s.zpass_addr),
-                     s.counter_pairs, s.checked, s.ovw, s.desync, s.tess,
+                     s.counter_pairs, s.checked, s.ovw, s.ovw_head, s.desync, s.tess,
                      ull(s.tess_min == ~0ULL ? 0 : s.tess_min >> 10), ull(s.tess_max >> 10),
                      s.tess_out, s.tess_low_late, s.tess_chg);
     }
@@ -414,13 +419,15 @@ inline void EndFrameIfNew(u64 task_frame) {
                      "draws_min=%u draws_avg=%llu draws_max=%u zpass_frame_max=%u zpass=%llu "
                      "zpass_first=%llu zpass_kept=%llu zpass_zeroed=%llu zpass_other=%llu "
                      "zpass_readers=%llu checked=%llu "
-                     "ovw=%llu desync=%llu tess=%llu tess_low_late=%llu tess_chg=%llu\n",
+                     "ovw=%llu ovw_head=%llu desync=%llu tess=%llu tess_low_late=%llu "
+                     "tess_chg=%llu\n",
                      static_cast<long>(std::time(nullptr)), sum.frames, sum.notable,
                      sum.wrap_frames, ull(sum.max_off >> 10), sum.draws_min,
                      ull(sum.draws_total / sum.frames), sum.draws_max, sum.zpass_max,
                      ull(sum.zpass_total), ull(sum.zpass_first), ull(sum.zpass_kept),
                      ull(sum.zpass_zeroed), ull(sum.zpass_other),
-                     ull(sum.zpass_readers), ull(sum.checked), ull(sum.ovw), ull(sum.desync),
+                     ull(sum.zpass_readers), ull(sum.checked), ull(sum.ovw), ull(sum.ovw_head),
+                     ull(sum.desync),
                      ull(sum.tess), ull(sum.tess_low_late), ull(sum.tess_chg));
         sum = FrameSum{};
     }
@@ -465,6 +472,7 @@ struct OvwState {
     u32 next{}; ///< The one the next pointer of the task is compared with
     bool tracking{};
     u32 lines{};
+    u32 tail_lines{};
 };
 
 /// Never destroyed: the GPU thread may outlive the statics.
@@ -511,9 +519,11 @@ inline void OvwTaskStart(u32 idx) {
 /// SubmitGfx did, so the n-th pointer here is the n-th snapshot. Prints OVWDIAG kind=changed when
 /// the 64 bytes behind it are no longer what the guest submitted: where, the first dwords that
 /// differ, and the nearest pointer of a DCB submitted later that starts before the end of those
-/// 64 bytes and at most 4 KiB below (by_submit=0: none). kind=desync when the pointers stop
-/// matching the submitted DCB; the task is not compared further. First 300 lines; the counts are
-/// in the ARENADIAG and ARENATASK lines.
+/// 64 bytes and at most 4 KiB below (by_submit=0: none). kind=tail when the first 16 bytes are
+/// intact: a table shorter than 64 bytes has a neighbour there, which a later DCB may fill
+/// without any overwrite. kind=desync when the pointers stop matching the submitted DCB; the task
+/// is not compared further. First 300 changed and desync lines, first 50 tail lines; the counts
+/// are in the ARENADIAG and ARENATASK lines.
 inline void OvwCheck(u64 addr) {
     if (!IsSnapAddr(addr)) {
         return;
@@ -549,14 +559,20 @@ inline void OvwCheck(u64 addr) {
     }
     ++t.ovw;
     ++frame_stats.ovw;
-    if (o.lines >= 300) {
-        return;
-    }
-    ++o.lines;
     u32 diff = 0;
     while (diff < 15 && now[diff] == snap.data[diff]) {
         ++diff;
     }
+    const bool head = diff < 4;
+    if (head) {
+        ++t.ovw_head;
+        ++frame_stats.ovw_head;
+    }
+    u32& lines = head ? o.lines : o.tail_lines;
+    if (lines >= (head ? 300u : 50u)) {
+        return;
+    }
+    ++lines;
     const u32 from = diff > 12 ? 12 : diff;
     u32 submits = 0;
     u32 by_submit = 0;
@@ -586,11 +602,11 @@ inline void OvwCheck(u64 addr) {
     }
     const u64 block_off = (addr - ArenaBase) % ArenaBlock;
     std::fprintf(stderr,
-                 "OVWDIAG kind=changed frame=%llu lag=%lld submit=%u submits=%u dcb=%#llx i=%u "
+                 "OVWDIAG kind=%s frame=%llu lag=%lld submit=%u submits=%u dcb=%#llx i=%u "
                  "cursor=%#llx addr=%#llx blk=%c off_kb=%llu diff_dw=%u old=%08x,%08x,%08x,%08x "
                  "new=%08x,%08x,%08x,%08x by_submit=%u by_frame=%llu by_dcb=%#llx by_addr=%#llx\n",
-                 ull(cur_task_frame), static_cast<long long>(Lag()), o.cur_idx, submits,
-                 ull(t.dcb), o.next - 1, ull(cursor), ull(addr),
+                 head ? "changed" : "tail", ull(cur_task_frame), static_cast<long long>(Lag()),
+                 o.cur_idx, submits, ull(t.dcb), o.next - 1, ull(cursor), ull(addr),
                  addr - ArenaBase < ArenaBlock ? 'A' : 'B', ull(block_off >> 10), diff,
                  snap.data[from], snap.data[from + 1], snap.data[from + 2], snap.data[from + 3],
                  now[from], now[from + 1], now[from + 2], now[from + 3], by_submit, ull(by_frame),
