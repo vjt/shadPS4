@@ -1432,11 +1432,11 @@ void Rasterizer::TessDiagKeyZero(const u32* user_data, s32 ptr_index, u32 dword_
 
     // a. The draw.
     std::fprintf(stderr,
-                 "TESSDIAG2 ev=%u draw t=%ld pgm=%#llx stage=%u num_indices=%u num_instances=%u "
-                 "hdr=%#x op=%#x pred=%u stage_enable=%#x prim=%u\n",
-                 ev, long(std::time(nullptr)), ull(pgm_hash), sw_stage, regs.num_indices,
-                 regs.num_instances.num_instances, hdr, (hdr >> 8) & 0xffu, hdr & 1u,
-                 u32(regs.stage_enable.raw), u32(regs.primitive_type));
+                 "TESSDIAG2 ev=%u draw t=%ld trigger=%s pgm=%#llx stage=%u num_indices=%u "
+                 "num_instances=%u hdr=%#x op=%#x pred=%u stage_enable=%#x prim=%u\n",
+                 ev, long(std::time(nullptr)), TessDiag::key_trigger, ull(pgm_hash), sw_stage,
+                 regs.num_indices, regs.num_instances.num_instances, hdr, (hdr >> 8) & 0xffu,
+                 hdr & 1u, u32(regs.stage_enable.raw), u32(regs.primitive_type));
 
     // b. The parse context.
     const s64 ud_reg = user_data - &regs.reg_array[AmdGpu::Regs::ShRegWordOffset];

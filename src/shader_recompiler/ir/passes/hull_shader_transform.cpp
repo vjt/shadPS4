@@ -759,8 +759,10 @@ void TessellationPreprocess(IR::Program& program, RuntimeInfo& runtime_info) {
                      static_cast<long long>(diag_base - TessDiag::cursor),
                      int(diag_base >= TessDiag::span_start && diag_base < TessDiag::span_end));
         // The first compile of a program reaches this before any StageSpecialization.
-        if ((tess_constants.ls_stride == 0 || tess_constants.hs_cp_stride == 0) &&
-            TessDiag::on_key_zero) {
+        const char* const diag_trigger =
+            TessDiag::StrideTrigger(tess_constants.ls_stride, tess_constants.hs_cp_stride);
+        if (diag_trigger != nullptr && TessDiag::on_key_zero) {
+            TessDiag::key_trigger = diag_trigger;
             const u32 ptr_base = static_cast<u32>(info.tess_consts_ptr_base);
             const s32 ptr_index = ptr_base == IR::NumScalarRegs ? -1 : static_cast<s32>(ptr_base);
             TessDiag::on_key_zero(info.user_data.data(), ptr_index,

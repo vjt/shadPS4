@@ -105,6 +105,25 @@ using KeyZeroHook = void (*)(const u32* user_data, s32 ptr_index, u32 dword_offs
                              u32 sw_stage);
 inline KeyZeroHook on_key_zero{};
 
+/// The most a control point can take: 32 attributes of 16 bytes.
+inline constexpr u32 MaxTessStride = 512;
+
+/// Which test on the tessellation strides makes on_key_zero fire: "zero" (the compile would
+/// divide by it), "big" (no control point is that large, the constants are something else), or
+/// nullptr when both look right.
+constexpr const char* StrideTrigger(u32 ls_stride, u32 hs_cp_stride) {
+    if (ls_stride == 0 || hs_cp_stride == 0) {
+        return "zero";
+    }
+    if (ls_stride > MaxTessStride || hs_cp_stride > MaxTessStride) {
+        return "big";
+    }
+    return nullptr;
+}
+
+/// Set by the caller of on_key_zero right before the call; printed in the draw line.
+inline const char* key_trigger{"zero"};
+
 /// One BADFMT line with the descriptor MapNumberConversion is about to assert on (SnormNz with a
 /// data format it has no conversion for) and the parse context, wherever the descriptor is used.
 inline void BadFmt(const char* what, const u32* dwords, u32 num_dwords) noexcept {

@@ -186,18 +186,19 @@ struct StageSpecialization {
             info->ReadTessConstantBuffer(tess_constants);
             runtime_info.InitFromTessConstants(tess_constants);
             static std::atomic<int> tessdiag_zero{0};
-            const bool tessdiag_is_zero =
-                tess_constants.ls_stride == 0 || tess_constants.hs_cp_stride == 0;
-            if (tessdiag_is_zero && tessdiag_zero.fetch_add(1) < 50) {
+            const char* const tessdiag_trigger =
+                TessDiag::StrideTrigger(tess_constants.ls_stride, tess_constants.hs_cp_stride);
+            if (tessdiag_trigger != nullptr && tessdiag_zero.fetch_add(1) < 50) {
                 const u32* u = reinterpret_cast<const u32*>(&tess_constants);
                 std::fprintf(stderr,
-                             "TESSDIAG t=%ld key-zero pgm=%#llx stage=%u used=%x,%x,%x,%x,%x,%x,%x,"
+                             "TESSDIAG t=%ld key-%s pgm=%#llx stage=%u used=%x,%x,%x,%x,%x,%x,%x,"
                              "%x,%x\n",
-                             long(std::time(nullptr)), (unsigned long long)info->pgm_hash,
-                             u32(info->sw_stage), u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7],
-                             u[8]);
+                             long(std::time(nullptr)), tessdiag_trigger,
+                             (unsigned long long)info->pgm_hash, u32(info->sw_stage), u[0], u[1],
+                             u[2], u[3], u[4], u[5], u[6], u[7], u[8]);
             }
-            if (tessdiag_is_zero && TessDiag::on_key_zero) {
+            if (tessdiag_trigger != nullptr && TessDiag::on_key_zero) {
+                TessDiag::key_trigger = tessdiag_trigger;
                 const u32 ptr_base = static_cast<u32>(info->tess_consts_ptr_base);
                 const s32 ptr_index =
                     ptr_base == IR::NumScalarRegs ? -1 : static_cast<s32>(ptr_base);
