@@ -94,6 +94,11 @@ public:
         return num_commands.load();
     }
 
+    /// Test only: submits queued or running on the GPU thread.
+    u32 NumSubmits() const {
+        return num_submits.load();
+    }
+
     /// Test only, any thread: the submit and command counters and the length of the graphics
     /// queue (-1 when its lock is taken).
     void DiagCounts(u32& submits, s32& gfx_queue, u32& commands) {

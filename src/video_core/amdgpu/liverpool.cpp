@@ -256,14 +256,21 @@ void Liverpool::Process(std::stop_token stoken) {
             }
         }
 
+        // Test only: how long the block below keeps the idle signal back.
+        s64 diag_block_us = 0;
         if (submit_done) {
+            const auto diag_block_start = std::chrono::steady_clock::now();
             VideoCore::EndCapture();
             if (rasterizer) {
                 rasterizer->OnSubmit();
                 rasterizer->Flush();
             }
             submit_done = false;
+            diag_block_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                std::chrono::steady_clock::now() - diag_block_start)
+                                .count();
         }
+        TessDiag::end_block_us.store(diag_block_us, std::memory_order_relaxed);
 
         Platform::IrqC::Instance()->Signal(Platform::InterruptId::GpuIdle);
     }

@@ -23,6 +23,7 @@
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/amdgpu/pm4_cmds.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
+#include "video_core/tess_diag.h"
 
 extern Frontend::WindowSDL* g_window;
 std::unique_ptr<Vulkan::Presenter> presenter;
@@ -80,6 +81,24 @@ static constexpr u32 tessellation_offchip_buffer_size = 0x800000u;
 
 static void ResetSubmissionLock(Platform::InterruptId irq) {
     std::unique_lock lock{m_wait_idle};
+    // Test only: the GPU thread raises GpuIdle after its end-of-frame block. Work queued while
+    // that block ran is still pending here, and so is a lock taken for it (lock_was=1).
+    const u32 diag_submits = liverpool ? liverpool->NumSubmits() : 0;
+    const u32 diag_commands = liverpool ? liverpool->NumPendingCommands() : 0;
+    if (diag_submits != 0 || diag_commands != 0) {
+        const u32 diag_count =
+            TessDiag::num_idle_busy.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (diag_count <= 50) {
+            std::fprintf(stderr,
+                         "IDLEDIAG n=%u t=%ld num_submits=%u num_commands=%u frames_submitted=%llu "
+                         "block_us=%lld lock_was=%u cleared=1\n",
+                         diag_count, static_cast<long>(std::time(nullptr)), diag_submits,
+                         diag_commands, static_cast<unsigned long long>(frames_submitted),
+                         static_cast<long long>(
+                             TessDiag::end_block_us.load(std::memory_order_relaxed)),
+                         submission_lock);
+        }
+    }
     submission_lock = 0;
     cv_lock.notify_all();
 }

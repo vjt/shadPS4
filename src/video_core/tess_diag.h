@@ -53,6 +53,12 @@ inline std::atomic<u32> ring_next{0};
 
 /// Top level graphics submits started so far by the GPU thread.
 inline std::atomic<u32> submit_seq{0};
+
+/// How long the end-of-frame block of Liverpool::Process (OnSubmit and Flush) ran before the
+/// GpuIdle signal being raised, in microseconds; 0 when it did not run.
+inline std::atomic<s64> end_block_us{0};
+/// GpuIdle signals raised with submits or commands already queued again: the IDLEDIAG lines.
+inline std::atomic<u32> num_idle_busy{0};
 /// submit_seq of the last IT_CLEAR_STATE: registers written before it are gone.
 inline u32 clear_state_seq{};
 
