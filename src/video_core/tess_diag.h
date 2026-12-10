@@ -137,6 +137,33 @@ inline FrameSum frame_sum{};
 inline u32 arena_lines{};
 inline std::chrono::steady_clock::time_point arena_printed{};
 
+/// What one top level graphics task (one submitted DCB) did. GPU thread only.
+struct TaskStat {
+    u32 seq{};          ///< submit_seq: its number among the tasks the GPU thread started
+    u64 dcb{};
+    u32 dwords{};
+    s64 lag{};          ///< Lag() when it started
+    u32 draws{};
+    u32 tables{};       ///< Pointers into the blocks
+    u32 blocks{};       ///< Bit 0: it pointed into block A, bit 1: into block B
+    u64 ptr_min{~0ULL}; ///< Lowest and highest offset of those pointers in their block
+    u64 ptr_max{};
+    u32 low_late{};     ///< Pointers near the start of a block that had already gone high
+    u64 color{};        ///< Color target 0 and depth target when the task ended
+    u32 color_w{};
+    u32 color_h{};
+    u64 depth{};
+    u32 depth_w{};
+    u32 depth_h{};
+};
+/// The tasks of the guest frame being run, in the order the GPU thread ran them.
+inline std::array<TaskStat, 128> frame_tasks{};
+inline u32 frame_task_count{};
+inline TaskStat task_spare{};
+inline TaskStat* cur_task{&task_spare};
+inline u32 task_lines_notable{};
+inline u32 task_lines_sample{};
+
 /// Where the last occlusion counter dumps went and what was written there, by address.
 struct ZpassSlot {
     u64 addr;
@@ -181,13 +208,24 @@ inline void NoteArenaPtr(u64 addr) noexcept {
     const u32 block = rel >= ArenaBlock ? 1 : 0;
     const u64 off = rel - block * ArenaBlock;
     FrameStats& s = frame_stats;
+    TaskStat& t = *cur_task;
     ++s.tables;
+    ++t.tables;
+    t.blocks |= 1u << block;
+    if (off < t.ptr_min) {
+        t.ptr_min = off;
+    }
+    if (off > t.ptr_max) {
+        t.ptr_max = off;
+    }
     if (off < ArenaLow) {
         if (s.task_max[block] >= ArenaHigh) {
             ++s.wrap_in_task;
             s.wrap_addr = addr;
+            ++t.low_late;
         } else if (s.max_off[block] >= ArenaHigh) {
             ++s.low_after_high;
+            ++t.low_late;
         }
     }
     if (off > s.task_max[block]) {
@@ -198,9 +236,30 @@ inline void NoteArenaPtr(u64 addr) noexcept {
     }
 }
 
+/// One ARENATASK line per task of the frame that just ended: which DCB, how late, how many draws,
+/// the range of its pointers in the block, the targets bound when it ended.
+inline void PrintTasks(const char* why) {
+    using ull = unsigned long long;
+    static constexpr std::array<const char*, 4> BlockNames = {"-", "A", "B", "AB"};
+    const u32 stored = static_cast<u32>(frame_tasks.size());
+    const u32 num = frame_task_count < stored ? frame_task_count : stored;
+    for (u32 i = 0; i < num; ++i) {
+        const TaskStat& t = frame_tasks[i];
+        std::fprintf(stderr,
+                     "ARENATASK frame=%llu why=%s i=%u n=%u seq=%u dcb=%#llx dwords=%u lag=%lld "
+                     "draws=%u tables=%u blk=%s ptr_min_kb=%llu ptr_max_kb=%llu low_late=%u "
+                     "color=%#llx:%ux%u depth=%#llx:%ux%u\n",
+                     ull(cur_task_frame), why, i, frame_task_count, t.seq, ull(t.dcb), t.dwords,
+                     static_cast<long long>(t.lag), t.draws, t.tables, BlockNames[t.blocks & 3],
+                     ull(t.tables != 0 ? t.ptr_min >> 10 : 0), ull(t.ptr_max >> 10), t.low_late,
+                     ull(t.color), t.color_w, t.color_h, ull(t.depth), t.depth_w, t.depth_h);
+    }
+}
+
 /// Called at the start of every top level graphics task: closes the guest frame when the task
 /// belongs to a new one. Prints ARENADIAG frame for a frame that wrapped or filled a block past
-/// 7.5 MiB (first 200), and ARENADIAG sum every 10 s.
+/// 7.5 MiB (first 200), and ARENADIAG sum every 10 s. ARENATASK lines for the first 60 of those
+/// frames and, as a reference, for the frame that ends when a sum line is due (first 40).
 inline void EndFrameIfNew(u64 task_frame) {
     FrameStats& s = frame_stats;
     s.task_max = {};
@@ -243,7 +302,15 @@ inline void EndFrameIfNew(u64 task_frame) {
                      s.counter_pairs);
     }
     const auto now = std::chrono::steady_clock::now();
-    if (now - arena_printed >= std::chrono::seconds(10)) {
+    const bool sum_due = now - arena_printed >= std::chrono::seconds(10);
+    if (notable && task_lines_notable < 60) {
+        ++task_lines_notable;
+        PrintTasks("notable");
+    } else if (sum_due && task_lines_sample < 40) {
+        ++task_lines_sample;
+        PrintTasks("sample");
+    }
+    if (sum_due) {
         arena_printed = now;
         std::fprintf(stderr,
                      "ARENADIAG sum t=%ld frames=%u notable=%u wrap_frames=%u max_off_kb=%llu "
@@ -257,6 +324,8 @@ inline void EndFrameIfNew(u64 task_frame) {
         sum = FrameSum{};
     }
     s = FrameStats{};
+    frame_task_count = 0;
+    cur_task = &task_spare;
 }
 
 // The lag of the tasks started since the last LAGDIAG line. GPU thread only.
@@ -268,10 +337,20 @@ inline std::chrono::steady_clock::time_point lag_printed{};
 /// Called when the GPU thread starts a top level graphics task, submitted at guest frame
 /// task_frame. Every 10 s prints LAGDIAG: how many tasks started at lag 0, 1, 2 and 3 or more,
 /// the largest lag, and the running count of IDLEDIAG events.
-inline void NoteTaskStart(u64 task_frame) {
+inline void NoteTaskStart(u64 task_frame, u64 dcb, u32 dwords) {
     EndFrameIfNew(task_frame);
     cur_task_frame = task_frame;
     const u64 lag = guest_frames.load(std::memory_order_relaxed) - task_frame;
+    cur_task = &task_spare;
+    if (frame_task_count < frame_tasks.size()) {
+        cur_task = &frame_tasks[frame_task_count];
+    }
+    ++frame_task_count;
+    *cur_task = TaskStat{};
+    cur_task->seq = submit_seq.load(std::memory_order_relaxed);
+    cur_task->dcb = dcb;
+    cur_task->dwords = dwords;
+    cur_task->lag = static_cast<s64>(lag);
     ++lag_hist[lag < 3 ? lag : 3];
     if (lag > lag_max) {
         lag_max = lag;
@@ -292,6 +371,18 @@ inline void NoteTaskStart(u64 task_frame) {
     lag_hist.fill(0);
     lag_max = 0;
     lag_tasks = 0;
+}
+
+/// Called when a top level graphics task ends, with the targets its last draw had bound.
+inline void NoteTaskEnd(u64 color, u32 color_w, u32 color_h, u64 depth, u32 depth_w,
+                        u32 depth_h) noexcept {
+    TaskStat& t = *cur_task;
+    t.color = color;
+    t.color_w = color_w;
+    t.color_h = color_h;
+    t.depth = depth;
+    t.depth_w = depth_w;
+    t.depth_h = depth_h;
 }
 /// submit_seq of the last IT_CLEAR_STATE: registers written before it are gone.
 inline u32 clear_state_seq{};

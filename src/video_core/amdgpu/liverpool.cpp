@@ -380,7 +380,8 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, u64 diag_fr
 
     if (TessDiag::depth++ == 0) {
         TessDiag::submit_seq.fetch_add(1, std::memory_order_relaxed);
-        TessDiag::NoteTaskStart(diag_frame);
+        TessDiag::NoteTaskStart(diag_frame, reinterpret_cast<u64>(dcb.data()),
+                                static_cast<u32>(dcb.size()));
     }
 
     auto base_addr = reinterpret_cast<uintptr_t>(dcb.data());
@@ -411,6 +412,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, u64 diag_fr
             const PM4ItOpcode opcode = header->type3.opcode;
             if (IsDrawOpcode(opcode)) {
                 ++TessDiag::frame_stats.draws;
+                ++TessDiag::cur_task->draws;
             }
             if ((header->raw & 1u) != 0 && IsDrawOpcode(opcode)) {
                 ++TessDiag::num_predicate_draws;
@@ -1150,7 +1152,12 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, u64 diag_fr
         }
     }
 
-    --TessDiag::depth;
+    if (--TessDiag::depth == 0) {
+        const auto& diag_color = regs.color_buffers[0];
+        TessDiag::NoteTaskEnd(diag_color.Address(), diag_color.Pitch(), diag_color.Height(),
+                              regs.depth_buffer.DepthAddress(), regs.depth_buffer.Pitch(),
+                              regs.depth_buffer.Height());
+    }
     FIBER_EXIT;
 }
 
