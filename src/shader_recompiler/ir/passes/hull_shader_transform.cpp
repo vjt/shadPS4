@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <cstdio>
 #include <optional>
 #include <unordered_map>
 #include <vector>
@@ -427,6 +428,17 @@ static void SplitAddress(const IR::Value& addr, const Pred& is_stride, IR::IREmi
     }
 }
 
+// Test only, TESSSHAPE: what the transforms made of the control point accesses of one region
+struct ShapeStats {
+    u32 accesses{};
+    u32 dynamic{};       ///< Offset in the control point not an immediate
+    u32 dynamic_index{}; ///< Control point index not an immediate
+    u32 max_offset{};    ///< Largest immediate offset
+};
+ShapeStats shape_in;
+ShapeStats shape_out;
+ShapeStats* shape_cur{&shape_in};
+
 struct ControlPointAddress {
     IR::U32 index;
     IR::U32 attr_index;
@@ -446,11 +458,15 @@ static ControlPointAddress ResolveControlPointAddress(const IR::U32& addr, u32 o
     AddressSum index, offset;
     SplitAddress(addr, is_stride, ir, index, offset);
     offset.imm += off_dw;
+    ++shape_cur->accesses;
+    shape_cur->dynamic_index += index.var ? 1 : 0;
+    shape_cur->dynamic += offset.var ? 1 : 0;
     if (!offset.var) {
         if (stride && stride->IsImmediate()) {
             index.imm += offset.imm / stride->U32();
             offset.imm %= stride->U32();
         }
+        shape_cur->max_offset = std::max(shape_cur->max_offset, offset.imm);
         num_attrs = std::max(num_attrs, (offset.imm >> 4) + 1);
         return {index.Emit(ir), ir.Imm32(offset.imm >> 4), ir.Imm32((offset.imm & 0xFU) >> 2)};
     }
@@ -479,10 +495,54 @@ static IR::F32 ReadTessControlPointAttribute(const IR::U32& addr, const ControlP
     }
 }
 
+// Test only. One TESSSHAPE line per compiled tessellation program: its control point accesses
+// as resolved from the program, next to what the tess constants in memory would have given.
+// map_ok: every offset is an immediate below the stride in memory and a literal stride equals
+// it, so each access lands on the attribute it did. size_same: the arrays keep their size.
+static void PrintShape(const Info& info, const RuntimeInfo& runtime_info, u32 in_attrs,
+                       u32 out_attrs, u32 cp_stride_literal) {
+    static u32 lines = 0;
+    if (lines >= 4000) {
+        return;
+    }
+    ++lines;
+    const bool inject = TessGarbage::inject;
+    TessGarbage::inject = false;
+    TessellationDataConstantBuffer mem{};
+    info.ReadTessConstantBuffer(mem);
+    TessGarbage::inject = inject;
+
+    const bool is_tcs = info.sw_stage == SwStage::TessellationControl;
+    const u32 in_attrs_old = is_tcs ? Common::AlignUp(mem.ls_stride, 16) >> 4 : 0;
+    const u32 out_attrs_old = Common::AlignUp(mem.hs_cp_stride, 16) >> 4;
+    const bool map_ok =
+        shape_in.dynamic == 0 && shape_out.dynamic == 0 &&
+        (shape_in.accesses == 0 || shape_in.max_offset < mem.ls_stride) &&
+        (shape_out.accesses == 0 || shape_out.max_offset < mem.hs_cp_stride) &&
+        (cp_stride_literal == 0 || cp_stride_literal == mem.hs_cp_stride);
+    const bool size_same = in_attrs == in_attrs_old && out_attrs == out_attrs_old;
+    std::fprintf(stderr,
+                 "TESSSHAPE stage=%s pgm=%#llx threads=%u passthrough=%d ls_stride_mem=%u "
+                 "cp_stride_mem=%u cp_stride_literal=%u "
+                 "in=acc:%u,dyn:%u,dyn_idx:%u,max_off:%u,attrs:%u,attrs_old:%u "
+                 "out=acc:%u,dyn:%u,dyn_idx:%u,max_off:%u,attrs:%u,attrs_old:%u "
+                 "map_ok=%d size_same=%d\n",
+                 is_tcs ? "tcs" : "tes", static_cast<unsigned long long>(info.pgm_hash),
+                 is_tcs ? runtime_info.sw.tcs.num_threads : 0u,
+                 static_cast<int>(is_tcs && runtime_info.sw.tcs.IsPassthrough()), mem.ls_stride,
+                 mem.hs_cp_stride, cp_stride_literal, shape_in.accesses, shape_in.dynamic,
+                 shape_in.dynamic_index, shape_in.max_offset, in_attrs, in_attrs_old,
+                 shape_out.accesses, shape_out.dynamic, shape_out.dynamic_index,
+                 shape_out.max_offset, out_attrs, out_attrs_old, static_cast<int>(map_ok),
+                 static_cast<int>(size_same));
+}
+
 } // namespace
 
 void HullShaderTransform(IR::Program& program, const RuntimeInfo& runtime_info) {
     Info& info = program.info;
+    shape_in = {};
+    shape_out = {};
 
     const auto lower_load = [&](IR::Block* block, IR::Inst& inst, bool is_tcs_output_read) {
         IR::IREmitter ir{*block, IR::Block::InstructionList::s_iterator_to(inst)};
@@ -493,6 +553,7 @@ void HullShaderTransform(IR::Program& program, const RuntimeInfo& runtime_info) 
                                                     info.hs_output_cp_stride}
                                : ControlPointStride{info, TessConstantAttribute::LsStride};
         u32& num_attrs = is_tcs_output_read ? info.hs_num_output_attrs : info.hs_num_input_attrs;
+        shape_cur = is_tcs_output_read ? &shape_out : &shape_in;
         IR::Value attr_read;
         if (num_dwords == 1) {
             attr_read = ir.BitCast<IR::U32>(ReadTessControlPointAttribute(
@@ -614,6 +675,7 @@ void HullShaderTransform(IR::Program& program, const RuntimeInfo& runtime_info) 
                     if (output_kind == AttributeRegion::OutputCP) {
                         // Invocation ID array index is implicit, handled by SPIRV backend.
                         // What multiplies it is the stride
+                        shape_cur = &shape_out;
                         const auto cp =
                             ResolveControlPointAddress(addr, off_dw, IsInvocationId, std::nullopt,
                                                        ir, info.hs_num_output_attrs);
@@ -701,10 +763,14 @@ void HullShaderTransform(IR::Program& program, const RuntimeInfo& runtime_info) 
         // }
         // But as long as we treat invocation ID as 0 for all threads, shouldn't matter functionally
     }
+    PrintShape(info, runtime_info, info.hs_num_input_attrs, info.hs_num_output_attrs,
+               info.hs_output_cp_stride);
 }
 
 void DomainShaderTransform(const IR::Program& program, const RuntimeInfo& runtime_info) {
     const Info& info = program.info;
+    shape_in = {};
+    shape_out = {};
 
     for (IR::Block* block : program.blocks) {
         for (IR::Inst& inst : block->Instructions()) {
@@ -721,6 +787,7 @@ void DomainShaderTransform(const IR::Program& program, const RuntimeInfo& runtim
                         const ControlPointStride stride{info, TessConstantAttribute::HsCpStride,
                                                         runtime_info.sw.tes.hs_output_cp_stride};
                         u32 num_attrs{};
+                        shape_cur = &shape_out;
                         return ReadTessControlPointAttribute(addr, stride, ir, off_dw, false,
                                                              num_attrs);
                     } else {
@@ -747,6 +814,8 @@ void DomainShaderTransform(const IR::Program& program, const RuntimeInfo& runtim
             }
         }
     }
+    PrintShape(info, runtime_info, 0, runtime_info.sw.tes.num_input_attrs,
+               runtime_info.sw.tes.hs_output_cp_stride);
 }
 
 static void LowerOffChipBufferAccess(IR::Program& program) {
