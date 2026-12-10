@@ -147,13 +147,14 @@ namespace {
 using namespace Shader::Optimiation::PatternMatching;
 
 static void InitTessConstants(IR::ScalarReg sharp_ptr_base, s32 sharp_dword_offset,
-                              Shader::Info& info, Shader::RuntimeInfo& runtime_info,
-                              TessellationDataConstantBuffer& tess_constants) {
+                              Shader::Info& info, Shader::RuntimeInfo& runtime_info) {
     info.tess_consts_ptr_base = sharp_ptr_base;
     info.tess_consts_dword_offset = sharp_dword_offset;
-    info.ReadTessConstantBuffer(tess_constants);
-    runtime_info.InitFromTessConstants(tess_constants);
-    return;
+    if (runtime_info.NeedsTessConstants()) {
+        TessellationDataConstantBuffer tess_constants;
+        info.ReadTessConstantBuffer(tess_constants);
+        runtime_info.InitFromTessConstants(tess_constants);
+    }
 }
 
 struct TessSharpLocation {
@@ -805,7 +806,6 @@ static void LowerOffChipBufferAccess(IR::Program& program) {
 void TessellationPreprocess(IR::Program& program, RuntimeInfo& runtime_info) {
     LowerOffChipBufferAccess(program);
 
-    TessellationDataConstantBuffer tess_constants;
     Shader::Info& info = program.info;
     // Find the TessellationDataConstantBuffer V#
     for (IR::Block* block : program.blocks) {
@@ -839,7 +839,7 @@ void TessellationPreprocess(IR::Program& program, RuntimeInfo& runtime_info) {
                             }
                             InitTessConstants(sharp_location->ptr_base,
                                               static_cast<s32>(sharp_location->dword_off), info,
-                                              runtime_info, tess_constants);
+                                              runtime_info);
                             return true;
                         }
                         UNREACHABLE_MSG("Failed to match tess constant sharp");
