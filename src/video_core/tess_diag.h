@@ -128,6 +128,14 @@ struct FrameStats {
     u32 checked{}; ///< Pointers compared with what the guest submitted, see OvwCheck
     u32 ovw{};     ///< Those whose 64 bytes had changed
     u32 desync{};  ///< Tasks whose pointers stopped matching the submitted DCB
+    u32 tess{};    ///< Tessellated draws
+    u64 tess_min{~0ULL}; ///< Lowest and highest offset of their constants in the block
+    u64 tess_max{};
+    u32 tess_out{};      ///< Those with the constants outside the two blocks
+    /// Those with the constants near the start of a block that had already gone high: the draw
+    /// that reads what the allocator may have handed out again.
+    u32 tess_low_late{};
+    u32 tess_chg{}; ///< Those whose constants differ from an earlier read at the same base
 };
 inline FrameStats frame_stats{};
 
@@ -148,8 +156,12 @@ struct FrameSum {
     u64 checked{};
     u64 ovw{};
     u64 desync{};
+    u64 tess{};
+    u64 tess_low_late{};
+    u64 tess_chg{};
 };
 inline FrameSum frame_sum{};
+inline u32 tcbchg_lines{};
 inline u32 arena_lines{};
 inline std::chrono::steady_clock::time_point arena_printed{};
 
@@ -160,6 +172,8 @@ struct TaskStat {
     u32 dwords{};
     s64 lag{};          ///< Lag() when it started
     u32 draws{};
+    u32 tess{};         ///< Tessellated draws
+    u32 tess_low_late{}; ///< See FrameStats
     u32 tables{};       ///< Pointers into the blocks
     u32 blocks{};       ///< Bit 0: it pointed into block A, bit 1: into block B
     u64 ptr_min{~0ULL}; ///< Lowest and highest offset of those pointers in their block
@@ -267,10 +281,12 @@ inline void PrintTasks(const char* why) {
         const TaskStat& t = frame_tasks[i];
         std::fprintf(stderr,
                      "ARENATASK frame=%llu why=%s i=%u n=%u seq=%u dcb=%#llx dwords=%u lag=%lld "
-                     "draws=%u tables=%u blk=%s ptr_min_kb=%llu ptr_max_kb=%llu low_late=%u "
+                     "draws=%u tess=%u tess_low_late=%u tables=%u blk=%s ptr_min_kb=%llu "
+                     "ptr_max_kb=%llu low_late=%u "
                      "snaps=%u checked=%u ovw=%u desync=%u color=%#llx:%ux%u depth=%#llx:%ux%u\n",
                      ull(cur_task_frame), why, i, frame_task_count, t.seq, ull(t.dcb), t.dwords,
-                     static_cast<long long>(t.lag), t.draws, t.tables, BlockNames[t.blocks & 3],
+                     static_cast<long long>(t.lag), t.draws, t.tess, t.tess_low_late, t.tables,
+                     BlockNames[t.blocks & 3],
                      ull(t.tables != 0 ? t.ptr_min >> 10 : 0), ull(t.ptr_max >> 10), t.low_late,
                      t.snaps, t.checked, t.ovw, t.desync, ull(t.color), t.color_w, t.color_h,
                      ull(t.depth), t.depth_w, t.depth_h);
@@ -289,7 +305,8 @@ inline void EndFrameIfNew(u64 task_frame) {
     }
     FrameSum& sum = frame_sum;
     const u64 max_off = s.max_off[0] > s.max_off[1] ? s.max_off[0] : s.max_off[1];
-    const bool notable = s.wrap_in_task != 0 || max_off >= ArenaNotable || s.ovw != 0;
+    const bool notable =
+        s.wrap_in_task != 0 || max_off >= ArenaNotable || s.ovw != 0 || s.tess_chg != 0;
     ++sum.frames;
     sum.notable += notable ? 1 : 0;
     sum.wrap_frames += s.wrap_in_task != 0 ? 1 : 0;
@@ -313,6 +330,9 @@ inline void EndFrameIfNew(u64 task_frame) {
     sum.checked += s.checked;
     sum.ovw += s.ovw;
     sum.desync += s.desync;
+    sum.tess += s.tess;
+    sum.tess_low_late += s.tess_low_late;
+    sum.tess_chg += s.tess_chg;
     using ull = unsigned long long;
     if (notable && arena_lines < 200) {
         ++arena_lines;
@@ -320,11 +340,14 @@ inline void EndFrameIfNew(u64 task_frame) {
                      "ARENADIAG frame=%llu max_a_kb=%llu max_b_kb=%llu tables=%u wrap_in_task=%u "
                      "wrap_addr=%#llx low_after_high=%u draws=%u zpass=%u zpass_rewritten=%u "
                      "zpass_kept=%u zpass_readers=%u zpass_addr=%#llx counter_pairs=%u "
-                     "checked=%u ovw=%u desync=%u\n",
+                     "checked=%u ovw=%u desync=%u tess=%u tess_min_kb=%llu tess_max_kb=%llu "
+                     "tess_out=%u tess_low_late=%u tess_chg=%u\n",
                      ull(cur_task_frame), ull(s.max_off[0] >> 10), ull(s.max_off[1] >> 10),
                      s.tables, s.wrap_in_task, ull(s.wrap_addr), s.low_after_high, s.draws,
                      s.zpass, s.zpass_rewritten, s.zpass_kept, s.zpass_readers, ull(s.zpass_addr),
-                     s.counter_pairs, s.checked, s.ovw, s.desync);
+                     s.counter_pairs, s.checked, s.ovw, s.desync, s.tess,
+                     ull(s.tess_min == ~0ULL ? 0 : s.tess_min >> 10), ull(s.tess_max >> 10),
+                     s.tess_out, s.tess_low_late, s.tess_chg);
     }
     const auto now = std::chrono::steady_clock::now();
     const bool sum_due = now - arena_printed >= std::chrono::seconds(10);
@@ -341,12 +364,13 @@ inline void EndFrameIfNew(u64 task_frame) {
                      "ARENADIAG sum t=%ld frames=%u notable=%u wrap_frames=%u max_off_kb=%llu "
                      "draws_min=%u draws_avg=%llu draws_max=%u zpass_frame_max=%u zpass=%llu "
                      "zpass_rewritten=%llu zpass_kept=%llu zpass_readers=%llu checked=%llu "
-                     "ovw=%llu desync=%llu\n",
+                     "ovw=%llu desync=%llu tess=%llu tess_low_late=%llu tess_chg=%llu\n",
                      static_cast<long>(std::time(nullptr)), sum.frames, sum.notable,
                      sum.wrap_frames, ull(sum.max_off >> 10), sum.draws_min,
                      ull(sum.draws_total / sum.frames), sum.draws_max, sum.zpass_max,
                      ull(sum.zpass_total), ull(sum.zpass_rewritten), ull(sum.zpass_kept),
-                     ull(sum.zpass_readers), ull(sum.checked), ull(sum.ovw), ull(sum.desync));
+                     ull(sum.zpass_readers), ull(sum.checked), ull(sum.ovw), ull(sum.desync),
+                     ull(sum.tess), ull(sum.tess_low_late), ull(sum.tess_chg));
         sum = FrameSum{};
     }
     s = FrameStats{};
@@ -642,8 +666,53 @@ constexpr const char* StrideTrigger(u32 ls_stride, u32 hs_cp_stride) {
 /// Set by the caller of on_key_zero right before the call; printed in the draw line.
 inline const char* key_trigger{"zero"};
 
-/// Records a tessellated draw in tess_ring. Called for the hull stage of every such draw.
+/// Records a tessellated draw in tess_ring and counts it. Called for the hull stage of every
+/// such draw. Prints TCBCHG (first 50) when one of the last 64 tessellated draws read other
+/// constants at the same base for the same hull shader in this frame.
 inline void NoteTessDraw(u64 hs, u64 sharp, u64 base, const u32* consts) noexcept {
+    using ull = unsigned long long;
+    FrameStats& s = frame_stats;
+    TaskStat& t = *cur_task;
+    ++s.tess;
+    ++t.tess;
+    if (base >= ArenaBase && base < ArenaBase + 2 * ArenaBlock) {
+        const u64 rel = base - ArenaBase;
+        const u32 block = rel >= ArenaBlock ? 1 : 0;
+        const u64 off = rel - block * ArenaBlock;
+        if (off < s.tess_min) {
+            s.tess_min = off;
+        }
+        if (off > s.tess_max) {
+            s.tess_max = off;
+        }
+        if (off < ArenaLow && s.max_off[block] >= ArenaHigh) {
+            ++s.tess_low_late;
+            ++t.tess_low_late;
+        }
+    } else {
+        ++s.tess_out;
+    }
+    for (const TessDrawRec& prev : tess_ring) {
+        if (prev.frame != cur_task_frame || prev.base != base || prev.hs != hs ||
+            std::memcmp(prev.consts.data(), consts, sizeof(prev.consts)) == 0) {
+            continue;
+        }
+        ++s.tess_chg;
+        if (tcbchg_lines < 50) {
+            ++tcbchg_lines;
+            std::fprintf(stderr,
+                         "TCBCHG frame=%llu lag=%lld hs=%#llx base=%#llx seq_then=%u "
+                         "cursor_then=%#llx seq_now=%u cursor_now=%#llx "
+                         "then=%x,%x,%x,%x,%x,%x,%x,%x,%x now=%x,%x,%x,%x,%x,%x,%x,%x,%x\n",
+                         ull(cur_task_frame), static_cast<long long>(Lag()), ull(hs), ull(base),
+                         prev.seq, ull(prev.cursor), submit_seq.load(std::memory_order_relaxed),
+                         ull(cursor), prev.consts[0], prev.consts[1], prev.consts[2],
+                         prev.consts[3], prev.consts[4], prev.consts[5], prev.consts[6],
+                         prev.consts[7], prev.consts[8], consts[0], consts[1], consts[2],
+                         consts[3], consts[4], consts[5], consts[6], consts[7], consts[8]);
+        }
+        break;
+    }
     TessDrawRec& rec = tess_ring[tess_ring_next++ % tess_ring.size()];
     rec.frame = cur_task_frame;
     rec.seq = submit_seq.load(std::memory_order_relaxed);
