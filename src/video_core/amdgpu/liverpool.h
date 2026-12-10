@@ -208,7 +208,8 @@ private:
     using CmdBuffer = std::pair<std::span<const u32>, std::span<const u32>>;
     CmdBuffer CopyCmdBuffers(std::span<const u32> dcb, std::span<const u32> ccb);
     /// diag_frame: test only, TessDiag::guest_frames when a top level DCB was submitted.
-    Task ProcessGraphics(std::span<const u32> dcb, u64 diag_frame = 0);
+    /// diag_submit: test only, what TessDiag::OvwSubmit returned for it.
+    Task ProcessGraphics(std::span<const u32> dcb, u64 diag_frame = 0, u32 diag_submit = 0);
     Task ProcessCeUpdate(std::span<const u32> ccb);
     template <bool is_indirect = false>
     Task ProcessCompute(std::span<const u32> acb, u32 vqid);

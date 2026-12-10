@@ -9,6 +9,9 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <mutex>
+#include <utility>
+#include <vector>
 #include "common/types.h"
 
 // Test only: state for the TESSDIAG2 lines printed when the tessellation constants of a draw read
@@ -73,6 +76,13 @@ inline s64 Lag() noexcept {
     return static_cast<s64>(guest_frames.load(std::memory_order_relaxed) - cur_task_frame);
 }
 
+// Parse context of Liverpool::ProcessGraphics.
+inline u32 depth{};
+inline u64 span_start{};
+inline u64 span_end{};
+inline u64 cursor{};
+inline u32 cur_header{};
+
 /// One tessellated draw as the GPU thread saw it: where the V# of its constants sits, where it
 /// points and what was there.
 struct TessDrawRec {
@@ -115,6 +125,9 @@ struct FrameStats {
     u32 zpass_readers{};   ///< SET_PREDICATION and COND_EXEC packets pointing at a dump slot
     u64 zpass_addr{};
     u32 counter_pairs{};
+    u32 checked{}; ///< Pointers compared with what the guest submitted, see OvwCheck
+    u32 ovw{};     ///< Those whose 64 bytes had changed
+    u32 desync{};  ///< Tasks whose pointers stopped matching the submitted DCB
 };
 inline FrameStats frame_stats{};
 
@@ -132,6 +145,9 @@ struct FrameSum {
     u64 zpass_rewritten{};
     u64 zpass_kept{};
     u64 zpass_readers{};
+    u64 checked{};
+    u64 ovw{};
+    u64 desync{};
 };
 inline FrameSum frame_sum{};
 inline u32 arena_lines{};
@@ -149,6 +165,10 @@ struct TaskStat {
     u64 ptr_min{~0ULL}; ///< Lowest and highest offset of those pointers in their block
     u64 ptr_max{};
     u32 low_late{};     ///< Pointers near the start of a block that had already gone high
+    u32 snaps{};        ///< Pointers SubmitGfx found in the DCB
+    u32 checked{};      ///< Pointers ProcessGraphics compared with them
+    u32 ovw{};          ///< Those whose 64 bytes had changed
+    u32 desync{};       ///< 1 when the pointers stopped matching the submitted DCB
     u64 color{};        ///< Color target 0 and depth target when the task ended
     u32 color_w{};
     u32 color_h{};
@@ -248,11 +268,12 @@ inline void PrintTasks(const char* why) {
         std::fprintf(stderr,
                      "ARENATASK frame=%llu why=%s i=%u n=%u seq=%u dcb=%#llx dwords=%u lag=%lld "
                      "draws=%u tables=%u blk=%s ptr_min_kb=%llu ptr_max_kb=%llu low_late=%u "
-                     "color=%#llx:%ux%u depth=%#llx:%ux%u\n",
+                     "snaps=%u checked=%u ovw=%u desync=%u color=%#llx:%ux%u depth=%#llx:%ux%u\n",
                      ull(cur_task_frame), why, i, frame_task_count, t.seq, ull(t.dcb), t.dwords,
                      static_cast<long long>(t.lag), t.draws, t.tables, BlockNames[t.blocks & 3],
                      ull(t.tables != 0 ? t.ptr_min >> 10 : 0), ull(t.ptr_max >> 10), t.low_late,
-                     ull(t.color), t.color_w, t.color_h, ull(t.depth), t.depth_w, t.depth_h);
+                     t.snaps, t.checked, t.ovw, t.desync, ull(t.color), t.color_w, t.color_h,
+                     ull(t.depth), t.depth_w, t.depth_h);
     }
 }
 
@@ -268,7 +289,7 @@ inline void EndFrameIfNew(u64 task_frame) {
     }
     FrameSum& sum = frame_sum;
     const u64 max_off = s.max_off[0] > s.max_off[1] ? s.max_off[0] : s.max_off[1];
-    const bool notable = s.wrap_in_task != 0 || max_off >= ArenaNotable;
+    const bool notable = s.wrap_in_task != 0 || max_off >= ArenaNotable || s.ovw != 0;
     ++sum.frames;
     sum.notable += notable ? 1 : 0;
     sum.wrap_frames += s.wrap_in_task != 0 ? 1 : 0;
@@ -289,17 +310,21 @@ inline void EndFrameIfNew(u64 task_frame) {
     sum.zpass_rewritten += s.zpass_rewritten;
     sum.zpass_kept += s.zpass_kept;
     sum.zpass_readers += s.zpass_readers;
+    sum.checked += s.checked;
+    sum.ovw += s.ovw;
+    sum.desync += s.desync;
     using ull = unsigned long long;
     if (notable && arena_lines < 200) {
         ++arena_lines;
         std::fprintf(stderr,
                      "ARENADIAG frame=%llu max_a_kb=%llu max_b_kb=%llu tables=%u wrap_in_task=%u "
                      "wrap_addr=%#llx low_after_high=%u draws=%u zpass=%u zpass_rewritten=%u "
-                     "zpass_kept=%u zpass_readers=%u zpass_addr=%#llx counter_pairs=%u\n",
+                     "zpass_kept=%u zpass_readers=%u zpass_addr=%#llx counter_pairs=%u "
+                     "checked=%u ovw=%u desync=%u\n",
                      ull(cur_task_frame), ull(s.max_off[0] >> 10), ull(s.max_off[1] >> 10),
                      s.tables, s.wrap_in_task, ull(s.wrap_addr), s.low_after_high, s.draws,
                      s.zpass, s.zpass_rewritten, s.zpass_kept, s.zpass_readers, ull(s.zpass_addr),
-                     s.counter_pairs);
+                     s.counter_pairs, s.checked, s.ovw, s.desync);
     }
     const auto now = std::chrono::steady_clock::now();
     const bool sum_due = now - arena_printed >= std::chrono::seconds(10);
@@ -315,17 +340,186 @@ inline void EndFrameIfNew(u64 task_frame) {
         std::fprintf(stderr,
                      "ARENADIAG sum t=%ld frames=%u notable=%u wrap_frames=%u max_off_kb=%llu "
                      "draws_min=%u draws_avg=%llu draws_max=%u zpass_frame_max=%u zpass=%llu "
-                     "zpass_rewritten=%llu zpass_kept=%llu zpass_readers=%llu\n",
+                     "zpass_rewritten=%llu zpass_kept=%llu zpass_readers=%llu checked=%llu "
+                     "ovw=%llu desync=%llu\n",
                      static_cast<long>(std::time(nullptr)), sum.frames, sum.notable,
                      sum.wrap_frames, ull(sum.max_off >> 10), sum.draws_min,
                      ull(sum.draws_total / sum.frames), sum.draws_max, sum.zpass_max,
                      ull(sum.zpass_total), ull(sum.zpass_rewritten), ull(sum.zpass_kept),
-                     ull(sum.zpass_readers));
+                     ull(sum.zpass_readers), ull(sum.checked), ull(sum.ovw), ull(sum.desync));
         sum = FrameSum{};
     }
     s = FrameStats{};
     frame_task_count = 0;
     cur_task = &task_spare;
+}
+
+// OVWDIAG: does the memory a submitted DCB points at change before the GPU thread reads it?
+
+/// The first 64 bytes behind one pointer into the frame blocks.
+struct PtrSnap {
+    u64 addr;
+    std::array<u32, 16> data;
+};
+
+/// The pointers OVWDIAG follows: the 64 bytes behind them are inside the two blocks.
+constexpr bool IsSnapAddr(u64 addr) noexcept {
+    return addr >= ArenaBase && addr <= ArenaBase + 2 * ArenaBlock - sizeof(PtrSnap::data);
+}
+
+/// One SubmitGfx call: the pointers of its DCB in the order ProcessGraphics meets them, and what
+/// was behind each when the guest submitted it.
+struct SubmitRec {
+    u32 idx{}; ///< Which SubmitGfx call, from 1; 0 = empty
+    u64 frame{};
+    u64 dcb{};
+    std::vector<PtrSnap> ptrs;
+};
+
+struct OvwState {
+    std::mutex mutex;
+    // Guarded by mutex.
+    u32 num_submits{};
+    std::array<SubmitRec, 256> ring{};
+    /// Per 64 bytes of the two blocks, the last submit with a pointer there and that pointer:
+    /// (idx << 32) | (pointer - ArenaBase).
+    std::array<u64, 2 * (ArenaBlock >> 6)> last_ref{};
+    // GPU thread only.
+    std::vector<PtrSnap> cur; ///< The snapshots of the task being run
+    u32 cur_idx{};
+    u32 next{}; ///< The one the next pointer of the task is compared with
+    bool tracking{};
+    u32 lines{};
+};
+
+/// Never destroyed: the GPU thread may outlive the statics.
+inline OvwState& Ovw() {
+    static OvwState* const state = new OvwState;
+    return *state;
+}
+
+/// Guest thread, in SubmitGfx: files the snapshots of a DCB and returns its submit number.
+inline u32 OvwSubmit(u64 frame, u64 dcb, std::vector<PtrSnap>&& ptrs) {
+    OvwState& o = Ovw();
+    std::scoped_lock lock{o.mutex};
+    const u32 idx = ++o.num_submits;
+    for (const PtrSnap& snap : ptrs) {
+        const u64 rel = snap.addr - ArenaBase;
+        o.last_ref[rel >> 6] = (u64(idx) << 32) | rel;
+    }
+    SubmitRec& rec = o.ring[idx % o.ring.size()];
+    rec.idx = idx;
+    rec.frame = frame;
+    rec.dcb = dcb;
+    rec.ptrs = std::move(ptrs);
+    return idx;
+}
+
+/// GPU thread, when a top level graphics task starts: takes the snapshots of its DCB.
+inline void OvwTaskStart(u32 idx) {
+    OvwState& o = Ovw();
+    o.cur.clear();
+    o.cur_idx = idx;
+    o.next = 0;
+    o.tracking = false;
+    std::scoped_lock lock{o.mutex};
+    SubmitRec& rec = o.ring[idx % o.ring.size()];
+    if (idx == 0 || rec.idx != idx) {
+        return; // More than 256 submits were queued: not compared
+    }
+    o.cur.swap(rec.ptrs);
+    o.tracking = true;
+    cur_task->snaps = static_cast<u32>(o.cur.size());
+}
+
+/// GPU thread, for every pointer ProcessGraphics meets in a SET_SH_REG of the task: the walk
+/// SubmitGfx did, so the n-th pointer here is the n-th snapshot. Prints OVWDIAG kind=changed when
+/// the 64 bytes behind it are no longer what the guest submitted: where, the first dwords that
+/// differ, and the nearest pointer of a DCB submitted later that starts before the end of those
+/// 64 bytes and at most 4 KiB below (by_submit=0: none). kind=desync when the pointers stop
+/// matching the submitted DCB; the task is not compared further. First 300 lines; the counts are
+/// in the ARENADIAG and ARENATASK lines.
+inline void OvwCheck(u64 addr) {
+    if (!IsSnapAddr(addr)) {
+        return;
+    }
+    OvwState& o = Ovw();
+    if (!o.tracking) {
+        return;
+    }
+    using ull = unsigned long long;
+    TaskStat& t = *cur_task;
+    if (o.next >= o.cur.size() || o.cur[o.next].addr != addr) {
+        o.tracking = false;
+        t.desync = 1;
+        ++frame_stats.desync;
+        if (o.lines < 300) {
+            ++o.lines;
+            std::fprintf(stderr,
+                         "OVWDIAG kind=desync frame=%llu lag=%lld submit=%u dcb=%#llx i=%u "
+                         "snaps=%u cursor=%#llx addr=%#llx expected=%#llx\n",
+                         ull(cur_task_frame), static_cast<long long>(Lag()), o.cur_idx,
+                         ull(t.dcb), o.next, static_cast<u32>(o.cur.size()), ull(cursor),
+                         ull(addr), ull(o.next < o.cur.size() ? o.cur[o.next].addr : 0));
+        }
+        return;
+    }
+    const PtrSnap& snap = o.cur[o.next++];
+    ++t.checked;
+    ++frame_stats.checked;
+    std::array<u32, 16> now;
+    std::memcpy(now.data(), reinterpret_cast<const void*>(addr), sizeof(now));
+    if (now == snap.data) {
+        return;
+    }
+    ++t.ovw;
+    ++frame_stats.ovw;
+    if (o.lines >= 300) {
+        return;
+    }
+    ++o.lines;
+    u32 diff = 0;
+    while (diff < 15 && now[diff] == snap.data[diff]) {
+        ++diff;
+    }
+    const u32 from = diff > 12 ? 12 : diff;
+    u32 submits = 0;
+    u32 by_submit = 0;
+    u64 by_addr = 0;
+    u64 by_frame = 0;
+    u64 by_dcb = 0;
+    {
+        std::scoped_lock lock{o.mutex};
+        submits = o.num_submits;
+        const u64 rel = addr - ArenaBase;
+        const u64 first = (rel + sizeof(now) - 1) >> 6;
+        for (u64 back = 0; back <= 65 && back <= first; ++back) {
+            const u64 ref = o.last_ref[first - back];
+            const u32 ref_idx = static_cast<u32>(ref >> 32);
+            if (ref_idx <= o.cur_idx || (ref & 0xFFFFFFFFULL) >= rel + sizeof(now)) {
+                continue;
+            }
+            by_submit = ref_idx;
+            by_addr = ArenaBase + (ref & 0xFFFFFFFFULL);
+            const SubmitRec& rec = o.ring[ref_idx % o.ring.size()];
+            if (rec.idx == ref_idx) {
+                by_frame = rec.frame;
+                by_dcb = rec.dcb;
+            }
+            break;
+        }
+    }
+    const u64 block_off = (addr - ArenaBase) % ArenaBlock;
+    std::fprintf(stderr,
+                 "OVWDIAG kind=changed frame=%llu lag=%lld submit=%u submits=%u dcb=%#llx i=%u "
+                 "cursor=%#llx addr=%#llx blk=%c off_kb=%llu diff_dw=%u old=%08x,%08x,%08x,%08x "
+                 "new=%08x,%08x,%08x,%08x by_submit=%u by_frame=%llu by_dcb=%#llx by_addr=%#llx\n",
+                 ull(cur_task_frame), static_cast<long long>(Lag()), o.cur_idx, submits,
+                 ull(t.dcb), o.next - 1, ull(cursor), ull(addr),
+                 addr - ArenaBase < ArenaBlock ? 'A' : 'B', ull(block_off >> 10), diff,
+                 snap.data[from], snap.data[from + 1], snap.data[from + 2], snap.data[from + 3],
+                 now[from], now[from + 1], now[from + 2], now[from + 3], by_submit, ull(by_frame),
+                 ull(by_dcb), ull(by_addr));
 }
 
 // The lag of the tasks started since the last LAGDIAG line. GPU thread only.
@@ -393,13 +587,6 @@ inline void Log(u64 addr, u64 size, Kind kind) noexcept {
     ring[slot] = WriteBack{addr, static_cast<u32>(size), static_cast<u32>(kind),
                            submit_seq.load(std::memory_order_relaxed)};
 }
-
-// Parse context of Liverpool::ProcessGraphics.
-inline u32 depth{};
-inline u64 span_start{};
-inline u64 span_end{};
-inline u64 cursor{};
-inline u32 cur_header{};
 
 /// The packet that last wrote a shader register.
 struct RegSource {

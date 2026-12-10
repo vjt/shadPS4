@@ -87,6 +87,63 @@ static std::span<const u32> NextPacket(std::span<const u32> span, size_t offset)
     return span.subspan(offset);
 }
 
+/// Test only: the pointers into the frame blocks that ProcessGraphics will meet in the SET_SH_REG
+/// packets of this DCB, in its order, each with the 64 bytes behind it as they are now. Runs on
+/// the guest thread at submit.
+static void DiagScanDcb(std::span<const u32> dcb, std::vector<TessDiag::PtrSnap>& out, u32 depth) {
+    u32 chains = 0;
+    while (!dcb.empty()) {
+        const auto* header = reinterpret_cast<const PM4Header*>(dcb.data());
+        const u32 type = header->type;
+        if (type == 2) {
+            dcb = dcb.subspan(1);
+            continue;
+        }
+        if (type != 3) {
+            return;
+        }
+        const u32 count = header->type3.NumWords();
+        if (count + 1 > dcb.size()) {
+            return;
+        }
+        const PM4ItOpcode opcode = header->type3.opcode;
+        if (opcode == PM4ItOpcode::SetShReg) {
+            const auto* set_data = reinterpret_cast<const PM4CmdSetData*>(header);
+            const bool compute = set_data->reg_offset >= 0x200 &&
+                                 set_data->reg_offset <= (0x200 + sizeof(ComputeProgram) / 4);
+            const u32* values = reinterpret_cast<const u32*>(header + 2);
+            for (u32 i = 0; !compute && i + 2 < count; ++i) {
+                u64 ptr;
+                std::memcpy(&ptr, values + i, sizeof(ptr));
+                ptr &= 0xFFFFFFFFFFFFULL;
+                if (!TessDiag::IsSnapAddr(ptr)) {
+                    continue;
+                }
+                TessDiag::PtrSnap& snap = out.emplace_back();
+                snap.addr = ptr;
+                std::memcpy(snap.data.data(), reinterpret_cast<const void*>(ptr),
+                            sizeof(snap.data));
+            }
+        } else if (opcode == PM4ItOpcode::IndirectBuffer && count >= 3) {
+            const auto* indirect_buffer = reinterpret_cast<const PM4CmdIndirectBuffer*>(header);
+            const std::span<const u32> inner{
+                indirect_buffer->Address<const u32>(),
+                static_cast<size_t>(indirect_buffer->ib_size.Value())};
+            if (indirect_buffer->chain) {
+                if (++chains > 64) {
+                    return;
+                }
+                dcb = inner;
+                continue;
+            }
+            if (depth < 8) {
+                DiagScanDcb(inner, out, depth + 1);
+            }
+        }
+        dcb = dcb.subspan(count + 1);
+    }
+}
+
 Liverpool::Liverpool() : guest_markers_enabled{EmulatorSettings.IsVkGuestMarkersEnabled()} {
     num_counter_pairs = Libraries::Kernel::sceKernelIsNeoMode() ? 16 : 8;
     TessDiag::sh_reg_base = &regs.reg_array[Regs::ShRegWordOffset];
@@ -375,13 +432,15 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
     FIBER_EXIT;
 }
 
-Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, u64 diag_frame) {
+Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, u64 diag_frame,
+                                           u32 diag_submit) {
     FIBER_ENTER(dcb_task_name);
 
     if (TessDiag::depth++ == 0) {
         TessDiag::submit_seq.fetch_add(1, std::memory_order_relaxed);
         TessDiag::NoteTaskStart(diag_frame, reinterpret_cast<u64>(dcb.data()),
                                 static_cast<u32>(dcb.size()));
+        TessDiag::OvwTaskStart(diag_submit);
     }
 
     auto base_addr = reinterpret_cast<uintptr_t>(dcb.data());
@@ -569,6 +628,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, u64 diag_fr
                         u64 diag_ptr;
                         std::memcpy(&diag_ptr, diag_values + i, sizeof(diag_ptr));
                         TessDiag::NoteArenaPtr(diag_ptr & 0xFFFFFFFFFFFFULL);
+                        TessDiag::OvwCheck(diag_ptr & 0xFFFFFFFFFFFFULL);
                     }
                     std::memcpy(&regs.reg_array[Regs::ShRegWordOffset + set_data->reg_offset],
                                 header + 2, set_size);
@@ -1523,7 +1583,14 @@ void Liverpool::SubmitGfx(std::span<const u32> dcb, std::span<const u32> ccb) {
         std::tie(dcb, ccb) = CopyCmdBuffers(dcb, ccb);
     }
 
-    auto task = ProcessGraphics(dcb, TessDiag::guest_frames.load(std::memory_order_relaxed));
+    // Test only: what the DCB points at now, to compare when the GPU thread gets to it.
+    const u64 diag_frame = TessDiag::guest_frames.load(std::memory_order_relaxed);
+    std::vector<TessDiag::PtrSnap> diag_ptrs;
+    DiagScanDcb(dcb, diag_ptrs, 0);
+    const u32 diag_submit =
+        TessDiag::OvwSubmit(diag_frame, reinterpret_cast<u64>(dcb.data()), std::move(diag_ptrs));
+
+    auto task = ProcessGraphics(dcb, diag_frame, diag_submit);
     {
         std::scoped_lock lock{submit_mutex, queue.m_access};
         if (!ccb.empty()) {
