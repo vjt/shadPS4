@@ -7,6 +7,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <mutex>
@@ -213,6 +214,18 @@ struct ZpassSlot {
 };
 inline std::array<ZpassSlot, 4096> zpass_slots{};
 inline u32 zpass_used{};
+
+/// MILES_ZPASS_ZERO=1 in the environment: the counter the dumps write does not advance, so every
+/// occlusion query reads 0 samples passed instead of always some.
+inline bool zpass_zero{};
+
+/// Reads the knob and says in the log which way this run goes. Called before the GPU thread
+/// starts.
+inline void InitZpassZero() {
+    const char* const env = std::getenv("MILES_ZPASS_ZERO");
+    zpass_zero = env != nullptr && env[0] == '1';
+    std::fprintf(stderr, "ZPASSDIAG zero=%d\n", static_cast<int>(zpass_zero));
+}
 
 /// The entry of addr, or the free one it would take.
 inline ZpassSlot& FindZpass(u64 addr) noexcept {

@@ -147,6 +147,7 @@ static void DiagScanDcb(std::span<const u32> dcb, std::vector<TessDiag::PtrSnap>
 Liverpool::Liverpool() : guest_markers_enabled{EmulatorSettings.IsVkGuestMarkersEnabled()} {
     num_counter_pairs = Libraries::Kernel::sceKernelIsNeoMode() ? 16 : 8;
     TessDiag::sh_reg_base = &regs.reg_array[Regs::ShRegWordOffset];
+    TessDiag::InitZpassZero();
     process_thread = std::jthread{std::bind_front(&Liverpool::Process, this)};
     BurstDiag::Start(this);
 }
@@ -922,7 +923,10 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, u64 diag_fr
                         for (s32 i = 0; i < num_counter_pairs; ++i, results += 2) {
                             *results = pixel_counter | OcclusionCounterValidMask;
                         }
-                        pixel_counter += OcclusionCounterStep;
+                        // Test only: MILES_ZPASS_ZERO=1 keeps begin and end equal.
+                        if (!TessDiag::zpass_zero) {
+                            pixel_counter += OcclusionCounterStep;
+                        }
                     }
                 }
                 break;
