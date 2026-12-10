@@ -94,6 +94,16 @@ public:
         return num_commands.load();
     }
 
+    /// Test only, any thread: the submit and command counters and the length of the graphics
+    /// queue (-1 when its lock is taken).
+    void DiagCounts(u32& submits, s32& gfx_queue, u32& commands) {
+        submits = num_submits.load();
+        commands = num_commands.load();
+        auto& queue = mapped_queues[GfxQueueId];
+        std::unique_lock<std::mutex> lk{queue.m_access, std::try_to_lock};
+        gfx_queue = lk.owns_lock() ? static_cast<s32>(queue.submits.size()) : -1;
+    }
+
     void SetVoPort(Libraries::VideoOut::VideoOutPort* port) {
         vo_port = port;
     }

@@ -20,6 +20,9 @@
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/tess_diag.h"
 
+// Last: it pulls in system headers with short names.
+#include "video_core/burst_diag.h"
+
 namespace AmdGpu {
 
 static const char* dcb_task_name{"DCB_TASK"};
@@ -88,6 +91,7 @@ Liverpool::Liverpool() : guest_markers_enabled{EmulatorSettings.IsVkGuestMarkers
     num_counter_pairs = Libraries::Kernel::sceKernelIsNeoMode() ? 16 : 8;
     TessDiag::sh_reg_base = &regs.reg_array[Regs::ShRegWordOffset];
     process_thread = std::jthread{std::bind_front(&Liverpool::Process, this)};
+    BurstDiag::Start(this);
 }
 
 Liverpool::~Liverpool() {
