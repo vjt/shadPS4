@@ -312,6 +312,24 @@ constexpr NumberConversion MapNumberConversion(const NumberFormat num_fmt,
     }
 }
 
+/// Test only: the pairs MapNumberConversion asserts on.
+constexpr bool IsUnmappedSnormNz(const NumberFormat num_fmt, const DataFormat data_fmt) {
+    if (num_fmt != NumberFormat::SnormNz) {
+        return false;
+    }
+    switch (data_fmt) {
+    case DataFormat::Format8:
+    case DataFormat::Format8_8:
+    case DataFormat::Format8_8_8_8:
+    case DataFormat::Format16:
+    case DataFormat::Format16_16:
+    case DataFormat::Format16_16_16_16:
+        return false;
+    default:
+        return true;
+    }
+}
+
 constexpr NumberClass GetNumberClass(const NumberFormat nfmt) {
     switch (nfmt) {
     case NumberFormat::Sint:

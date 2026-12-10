@@ -5,6 +5,7 @@
 
 #include <array>
 #include <atomic>
+#include <cstdio>
 #include "common/types.h"
 
 // Test only: state for the TESSDIAG2 lines printed when the tessellation constants of a draw read
@@ -100,5 +101,23 @@ inline u32 num_rewind_waits{};
 using KeyZeroHook = void (*)(const u32* user_data, s32 ptr_index, u32 dword_offset, u64 pgm_hash,
                              u32 sw_stage);
 inline KeyZeroHook on_key_zero{};
+
+/// One BADFMT line with the descriptor MapNumberConversion is about to assert on (SnormNz with a
+/// data format it has no conversion for) and the parse context, wherever the descriptor is used.
+inline void BadFmt(const char* what, const u32* dwords, u32 num_dwords) noexcept {
+    char buf[512];
+    int len = std::snprintf(buf, sizeof(buf),
+                            "BADFMT what=%s seq=%u depth=%u span=%#llx-%#llx cursor=%#llx "
+                            "hdr=%#x dw=",
+                            what, submit_seq.load(std::memory_order_relaxed), depth,
+                            static_cast<unsigned long long>(span_start),
+                            static_cast<unsigned long long>(span_end),
+                            static_cast<unsigned long long>(cursor), cur_header);
+    for (u32 i = 0; i < num_dwords && len > 0 && len < static_cast<int>(sizeof(buf)) - 10; ++i) {
+        len += std::snprintf(buf + len, sizeof(buf) - static_cast<size_t>(len), "%s%08x",
+                             i != 0 ? "," : "", dwords[i]);
+    }
+    std::fprintf(stderr, "%s\n", buf);
+}
 
 } // namespace TessDiag

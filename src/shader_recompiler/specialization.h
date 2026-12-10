@@ -13,6 +13,7 @@
 #include "shader_recompiler/frontend/fetch_shader.h"
 #include "shader_recompiler/info.h"
 #include "shader_recompiler/profile.h"
+#include "shader_recompiler/sharp_diag.h"
 #include "video_core/amdgpu/pixel_format.h"
 #include "video_core/tess_diag.h"
 
@@ -121,7 +122,7 @@ struct StageSpecialization {
         }
         u32 binding{};
         ForEachSharp(binding, buffers, info->buffers,
-                     [](auto& spec, const auto& desc, AmdGpu::Buffer sharp) {
+                     [this](auto& spec, const auto& desc, AmdGpu::Buffer sharp) {
                          spec.stride = sharp.GetStride();
                          spec.is_formatted = desc.is_formatted;
                          spec.swizzle_enable = sharp.swizzle_enable;
@@ -129,6 +130,15 @@ struct StageSpecialization {
                              spec.data_format = sharp.data_format;
                              spec.num_format = static_cast<u32>(sharp.GetNumberFmt());
                              spec.dst_sel = sharp.DstSelect();
+                             // Test only: where the V# that asserts below was read from.
+                             if (AmdGpu::IsUnmappedSnormNz(
+                                     AmdGpu::NumberFormat(sharp.num_format),
+                                     AmdGpu::DataFormat(sharp.data_format))) {
+                                 SharpDiag::DumpSharp(
+                                     "BADFMT", SharpDiag::next_id.fetch_add(1) + 1, *info, "buf",
+                                     static_cast<u32>(&desc - info->buffers.data()),
+                                     desc.sharp_fetch, true);
+                             }
                              spec.num_conversion = sharp.GetNumberConversion();
                          }
                          if (spec.swizzle_enable) {
@@ -146,6 +156,14 @@ struct StageSpecialization {
                              spec.dst_sel = sharp.DstSelect();
                          } else {
                              spec.is_srgb = sharp.GetNumberFmt() == AmdGpu::NumberFormat::Srgb;
+                         }
+                         // Test only: where the T# that asserts below was read from.
+                         if (AmdGpu::IsUnmappedSnormNz(AmdGpu::NumberFormat(sharp.num_format),
+                                                       AmdGpu::DataFormat(sharp.data_format))) {
+                             SharpDiag::DumpSharp(
+                                 "BADFMT", SharpDiag::next_id.fetch_add(1) + 1, *info, "img",
+                                 static_cast<u32>(&desc - info->images.data()), desc.sharp_fetch,
+                                 true);
                          }
                          spec.num_conversion = sharp.GetNumberConversion();
                          spec.num_bindings = desc.NumBindings(*info);

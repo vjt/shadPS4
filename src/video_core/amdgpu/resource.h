@@ -10,6 +10,7 @@
 #include "video_core/amdgpu/pixel_format.h"
 #include "video_core/amdgpu/swizzle.h"
 #include "video_core/amdgpu/tiling.h"
+#include "video_core/tess_diag.h"
 
 namespace AmdGpu {
 
@@ -88,6 +89,10 @@ struct Buffer {
     }
 
     NumberConversion GetNumberConversion() const noexcept {
+        if (IsUnmappedSnormNz(NumberFormat(num_format), DataFormat(data_format))) {
+            TessDiag::BadFmt("vsharp", reinterpret_cast<const u32*>(this),
+                             static_cast<u32>(sizeof(*this) / sizeof(u32)));
+        }
         return MapNumberConversion(NumberFormat(num_format), DataFormat(data_format));
     }
 
@@ -294,6 +299,10 @@ struct Image {
     }
 
     NumberConversion GetNumberConversion() const noexcept {
+        if (IsUnmappedSnormNz(NumberFormat(num_format), DataFormat(data_format))) {
+            TessDiag::BadFmt("tsharp", reinterpret_cast<const u32*>(this),
+                             static_cast<u32>(sizeof(*this) / sizeof(u32)));
+        }
         return MapNumberConversion(NumberFormat(num_format), DataFormat(data_format));
     }
 
