@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <array>
 #include <boost/container/set.hpp>
 #include <boost/container/small_vector.hpp>
 #include "common/types.h"
@@ -30,6 +31,17 @@ struct PersistentSrtInfo {
 
     void Serialize(Serialization::Archive& ar) const;
     bool Deserialize(Serialization::Archive& ar);
+};
+
+/// Test only: where the SRT walker copies one flatbuf dword from. path[0] is the user data
+/// register holding the root pointer, path[1..depth-1] the dword offset of each pointer followed
+/// from there, src_off_dw the dword offset of the value in the last table.
+struct SrtDiagSrc {
+    u16 flat_off_dw{};
+    u8 depth{};
+    bool dynamic{}; ///< An offset on the way is only known at run time, or the path is too deep.
+    std::array<u32, 6> path{};
+    u32 src_off_dw{};
 };
 
 } // namespace Shader
