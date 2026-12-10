@@ -256,6 +256,8 @@ private:
     u32 gpu_tid;
 #endif
     s32 curr_qid{-1};
+    /// Test only, GPU thread: tasks run to their end, for the STALLDIAG line.
+    u64 diag_tasks_done{};
 };
 
 } // namespace AmdGpu

@@ -5,7 +5,10 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
+#include <cstring>
+#include <ctime>
 #include "common/types.h"
 
 // Test only: state for the TESSDIAG2 lines printed when the tessellation constants of a draw read
@@ -118,6 +121,70 @@ inline void BadFmt(const char* what, const u32* dwords, u32 num_dwords) noexcept
                              i != 0 ? "," : "", dwords[i]);
     }
     std::fprintf(stderr, "%s\n", buf);
+}
+
+/// A wait of the GPU thread on something the guest has to change. Declared where the wait loop
+/// is, so it lives in the coroutine frame of the task and every wait has its own.
+struct WaitState {
+    std::chrono::steady_clock::time_point start{};
+    bool started{};
+    bool reported{};
+};
+
+/// The IndirectBuffer packet each nesting level of the graphics task was entered from;
+/// ib_stack[1] is the packet of the top level task that leads to level 2, and so on.
+inline std::array<u64, 8> ib_stack{};
+
+/// The wait the GPU thread turned in last, for the STALLDIAG line.
+inline const char* last_wait_queue{"none"};
+inline const char* last_wait_kind{"none"};
+inline u64 last_wait_packet{};
+
+/// Called on every turn of a wait loop of the GPU thread. Prints one WAITDIAG line when the wait
+/// has lasted 2 s: which wait, its packet and up to 8 dwords of it, the span being parsed, what
+/// it polls and the value there now. For the counter waits poll is ce_count and poll_val
+/// de_count.
+inline void NoteWait(WaitState& state, const char* queue, const char* kind, const void* packet,
+                     u64 wait_span_start, u64 wait_span_end, u64 poll, u64 poll_val) {
+    last_wait_queue = queue;
+    last_wait_kind = kind;
+    last_wait_packet = reinterpret_cast<u64>(packet);
+    const auto now = std::chrono::steady_clock::now();
+    if (!state.started) {
+        state.started = true;
+        state.start = now;
+        return;
+    }
+    if (state.reported || now - state.start < std::chrono::seconds(2)) {
+        return;
+    }
+    state.reported = true;
+
+    // Never read past the span: the packet may be the last thing mapped.
+    const u64 addr = reinterpret_cast<u64>(packet);
+    const bool in_span = addr >= wait_span_start && addr < wait_span_end;
+    u64 num_dw = in_span ? (wait_span_end - addr) / sizeof(u32) : 2;
+    if (num_dw > 8) {
+        num_dw = 8;
+    }
+    u32 dw[8]{};
+    std::memcpy(dw, packet, num_dw * sizeof(u32));
+    const long long waited_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(now - state.start).count();
+    std::fprintf(stderr,
+                 "WAITDIAG t=%ld queue=%s kind=%s waited_ms=%lld seq=%u depth=%u packet=%#llx "
+                 "span=%#llx-%#llx packet_in_span=%d poll=%#llx poll_val=%#llx "
+                 "ib=%#llx,%#llx,%#llx ndw=%u dw=%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x\n",
+                 static_cast<long>(std::time(nullptr)), queue, kind, waited_ms,
+                 submit_seq.load(std::memory_order_relaxed), depth,
+                 static_cast<unsigned long long>(addr),
+                 static_cast<unsigned long long>(wait_span_start),
+                 static_cast<unsigned long long>(wait_span_end), static_cast<int>(in_span),
+                 static_cast<unsigned long long>(poll), static_cast<unsigned long long>(poll_val),
+                 static_cast<unsigned long long>(ib_stack[1]),
+                 static_cast<unsigned long long>(ib_stack[2]),
+                 static_cast<unsigned long long>(ib_stack[3]), static_cast<u32>(num_dw), dw[0],
+                 dw[1], dw[2], dw[3], dw[4], dw[5], dw[6], dw[7]);
 }
 
 } // namespace TessDiag

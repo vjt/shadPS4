@@ -122,6 +122,7 @@ void Liverpool::ProcessCeQueue() {
     task.resume();
     if (task.done()) {
         task.destroy();
+        ++diag_tasks_done;
         std::scoped_lock lock{queue.m_access};
         ce_submits.pop();
         --num_submits;
@@ -151,6 +152,12 @@ void Liverpool::Process(std::stop_token stoken) {
     gpu_tid = gettid();
 #endif
 
+    // Test only: a stall is 2 s of turns of the inner loop that only yield, no task finishing.
+    auto stall_since = std::chrono::steady_clock::now();
+    auto stall_prev_turn = stall_since;
+    u64 stall_done = diag_tasks_done;
+    bool stall_reported = false;
+
     while (!stoken.stop_requested()) {
         {
             std::unique_lock lk{submit_mutex};
@@ -165,7 +172,60 @@ void Liverpool::Process(std::stop_token stoken) {
 
         curr_qid = -1;
 
+        // The time spent idle above is not a stall.
+        stall_since = std::chrono::steady_clock::now();
+        stall_prev_turn = stall_since;
+
         while ((num_submits || num_commands) && !stoken.stop_requested()) {
+            {
+                const auto now = std::chrono::steady_clock::now();
+                // A turn that took long did work, even if its task only yielded in the end.
+                if (diag_tasks_done != stall_done ||
+                    now - stall_prev_turn > std::chrono::milliseconds(100)) {
+                    if (stall_reported) {
+                        std::fprintf(
+                            stderr, "STALLDIAG t=%ld end stalled_ms=%lld task_finished=%d\n",
+                            static_cast<long>(std::time(nullptr)),
+                            static_cast<long long>(
+                                std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    now - stall_since)
+                                    .count()),
+                            static_cast<int>(diag_tasks_done != stall_done));
+                    }
+                    stall_done = diag_tasks_done;
+                    stall_since = now;
+                    stall_reported = false;
+                } else if (!stall_reported && now - stall_since >= std::chrono::seconds(2)) {
+                    stall_reported = true;
+                    size_t gfx_len = 0;
+                    size_t ce_len = 0;
+                    u32 asc_busy = 0;
+                    {
+                        auto& gfx_queue = mapped_queues[GfxQueueId];
+                        std::scoped_lock lock{gfx_queue.m_access};
+                        gfx_len = gfx_queue.submits.size();
+                        ce_len = ce_submits.size();
+                    }
+                    for (u32 qid = 1; qid < num_mapped_queues; ++qid) {
+                        std::scoped_lock lock{mapped_queues[qid].m_access};
+                        asc_busy += mapped_queues[qid].submits.empty() ? 0 : 1;
+                    }
+                    std::fprintf(stderr,
+                                 "STALLDIAG t=%ld begin num_submits=%u num_commands=%u "
+                                 "gfx_queue=%zu ce_queue=%zu asc_busy=%u curr_qid=%d seq=%u "
+                                 "depth=%u cursor=%#llx hdr=%#x last_wait=%s/%s "
+                                 "last_wait_packet=%#llx\n",
+                                 static_cast<long>(std::time(nullptr)), num_submits.load(),
+                                 num_commands.load(), gfx_len, ce_len, asc_busy, curr_qid,
+                                 TessDiag::submit_seq.load(std::memory_order_relaxed),
+                                 TessDiag::depth,
+                                 static_cast<unsigned long long>(TessDiag::cursor),
+                                 TessDiag::cur_header, TessDiag::last_wait_queue,
+                                 TessDiag::last_wait_kind,
+                                 static_cast<unsigned long long>(TessDiag::last_wait_packet));
+                }
+                stall_prev_turn = now;
+            }
             ProcessCommands();
             ProcessCeQueue();
 
@@ -185,6 +245,7 @@ void Liverpool::Process(std::stop_token stoken) {
 
             if (task.done()) {
                 task.destroy();
+                ++diag_tasks_done;
 
                 std::scoped_lock lock{queue.m_access};
                 queue.submits.pop();
@@ -255,8 +316,13 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
         }
         case PM4ItOpcode::WaitOnDeCounterDiff: {
             const auto diff = it_body[0];
+            TessDiag::WaitState diag_wait{};
             while (cblock.ce_count >= cblock.de_count &&
                    (cblock.ce_count - cblock.de_count) >= diff) {
+                TessDiag::NoteWait(diag_wait, "ce", "de_counter_diff", header,
+                                   reinterpret_cast<u64>(ccb.data()),
+                                   reinterpret_cast<u64>(ccb.data() + ccb.size()),
+                                   cblock.ce_count, cblock.de_count);
                 YIELD_CE();
             }
             break;
@@ -281,7 +347,12 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
                 break;
             }
             const auto* rewind = reinterpret_cast<const PM4CmdRewind*>(header);
+            TessDiag::WaitState diag_wait{};
             while (!rewind->Valid()) {
+                TessDiag::NoteWait(diag_wait, "ce", "rewind", header,
+                                   reinterpret_cast<u64>(ccb.data()),
+                                   reinterpret_cast<u64>(ccb.data() + ccb.size()),
+                                   reinterpret_cast<u64>(&rewind->raw), rewind->raw);
                 YIELD_CE();
             }
             break;
@@ -874,7 +945,12 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                 if (mem_semaphore->IsSignaling()) {
                     mem_semaphore->Signal();
                 } else {
+                    TessDiag::WaitState diag_wait{};
                     while (!mem_semaphore->Signaled()) {
+                        TessDiag::NoteWait(diag_wait, "gfx", "mem_semaphore", header, base_addr,
+                                           reinterpret_cast<u64>(dcb.data() + dcb.size()),
+                                           mem_semaphore->Address<u64>(),
+                                           *mem_semaphore->Address<u64*>());
                         YIELD_GFX();
                     }
                     mem_semaphore->Decrement();
@@ -894,7 +970,11 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                 if (!rewind->Valid()) {
                     ++TessDiag::num_rewind_waits;
                 }
+                TessDiag::WaitState diag_wait{};
                 while (!rewind->Valid()) {
+                    TessDiag::NoteWait(diag_wait, "gfx", "rewind", header, base_addr,
+                                       reinterpret_cast<u64>(dcb.data() + dcb.size()),
+                                       reinterpret_cast<u64>(&rewind->raw), rewind->raw);
                     YIELD_GFX();
                 }
                 break;
@@ -912,7 +992,16 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                     vo_port->WaitVoLabel([&] { return wait_reg_mem->Test(regs.reg_array); });
                     break;
                 }
+                TessDiag::WaitState diag_wait{};
                 while (!wait_reg_mem->Test(regs.reg_array)) {
+                    const bool poll_mem =
+                        wait_reg_mem->mem_space.Value() == PM4CmdWaitRegMem::MemSpace::Memory;
+                    TessDiag::NoteWait(diag_wait, "gfx", "wait_reg_mem", header, base_addr,
+                                       reinterpret_cast<u64>(dcb.data() + dcb.size()),
+                                       poll_mem ? reinterpret_cast<u64>(wait_addr)
+                                                : u64(wait_reg_mem->Reg()),
+                                       poll_mem ? u64(*wait_reg_mem->Address())
+                                                : u64(regs.reg_array[wait_reg_mem->Reg()]));
                     YIELD_GFX();
                 }
                 break;
@@ -925,6 +1014,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                     dcb = {indirect_buffer->Address<const u32>(), indirect_buffer->ib_size};
                     base_addr = reinterpret_cast<uintptr_t>(dcb.data());
                     continue;
+                }
+                if (TessDiag::depth < TessDiag::ib_stack.size()) {
+                    TessDiag::ib_stack[TessDiag::depth] = reinterpret_cast<u64>(header);
                 }
                 auto task = ProcessGraphics(
                     {indirect_buffer->Address<const u32>(), indirect_buffer->ib_size});
@@ -944,7 +1036,11 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                 break;
             }
             case PM4ItOpcode::WaitOnCeCounter: {
+                TessDiag::WaitState diag_wait{};
                 while (cblock.ce_count <= cblock.de_count) {
+                    TessDiag::NoteWait(diag_wait, "gfx", "ce_counter", header, base_addr,
+                                       reinterpret_cast<u64>(dcb.data() + dcb.size()),
+                                       cblock.ce_count, cblock.de_count);
                     YIELD_GFX();
                 }
                 break;
@@ -1175,7 +1271,11 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             if (!rewind->Valid()) {
                 ++TessDiag::num_rewind_waits;
             }
+            TessDiag::WaitState diag_wait{};
             while (!rewind->Valid()) {
+                TessDiag::NoteWait(diag_wait, "asc", "rewind", header, base_addr,
+                                   reinterpret_cast<u64>(acb.data() + acb.size()),
+                                   reinterpret_cast<u64>(&rewind->raw), rewind->raw);
                 YIELD_ASC(vqid);
             }
             break;
@@ -1270,7 +1370,12 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             if (mem_semaphore->IsSignaling()) {
                 mem_semaphore->Signal();
             } else {
+                TessDiag::WaitState diag_wait{};
                 while (!mem_semaphore->Signaled()) {
+                    TessDiag::NoteWait(diag_wait, "asc", "mem_semaphore", header, base_addr,
+                                       reinterpret_cast<u64>(acb.data() + acb.size()),
+                                       mem_semaphore->Address<u64>(),
+                                       *mem_semaphore->Address<u64*>());
                     YIELD_ASC(vqid);
                 }
                 mem_semaphore->Decrement();
@@ -1280,7 +1385,16 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
         case PM4ItOpcode::WaitRegMem: {
             const auto* wait_reg_mem = reinterpret_cast<const PM4CmdWaitRegMem*>(header);
             ASSERT(wait_reg_mem->engine.Value() == PM4CmdWaitRegMem::Engine::Me);
+            TessDiag::WaitState diag_wait{};
             while (!wait_reg_mem->Test(regs.reg_array)) {
+                const bool poll_mem =
+                    wait_reg_mem->mem_space.Value() == PM4CmdWaitRegMem::MemSpace::Memory;
+                TessDiag::NoteWait(diag_wait, "asc", "wait_reg_mem", header, base_addr,
+                                   reinterpret_cast<u64>(acb.data() + acb.size()),
+                                   poll_mem ? reinterpret_cast<u64>(wait_reg_mem->Address())
+                                            : u64(wait_reg_mem->Reg()),
+                                   poll_mem ? u64(*wait_reg_mem->Address())
+                                            : u64(regs.reg_array[wait_reg_mem->Reg()]));
                 YIELD_ASC(vqid);
             }
             break;
