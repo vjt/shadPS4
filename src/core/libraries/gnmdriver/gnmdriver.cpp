@@ -81,26 +81,40 @@ static constexpr u32 tessellation_offchip_buffer_size = 0x800000u;
 
 static void ResetSubmissionLock(Platform::InterruptId irq) {
     std::unique_lock lock{m_wait_idle};
-    // Test only: the GPU thread raises GpuIdle after its end-of-frame block. Work queued while
-    // that block ran is still pending here, and so is a lock taken for it (lock_was=1).
-    const u32 diag_submits = liverpool ? liverpool->NumSubmits() : 0;
+    // The GPU thread signals idle after its end-of-frame work. Submits queued meanwhile keep
+    // the lock: it is cleared by the idle signal that follows them. Read once, so the test
+    // line below reports what the decision was taken on.
+    const u32 pending_submits = liverpool ? liverpool->NumSubmits() : 0;
+    // Test only: the signals that find work queued again, and whether a lock was held for it.
     const u32 diag_commands = liverpool ? liverpool->NumPendingCommands() : 0;
-    if (diag_submits != 0 || diag_commands != 0) {
+    if (pending_submits != 0 || diag_commands != 0) {
         const u32 diag_count =
             TessDiag::num_idle_busy.fetch_add(1, std::memory_order_relaxed) + 1;
         if (diag_count <= 50) {
             std::fprintf(stderr,
                          "IDLEDIAG n=%u t=%ld num_submits=%u num_commands=%u frames_submitted=%llu "
-                         "block_us=%lld lock_was=%u cleared=1\n",
-                         diag_count, static_cast<long>(std::time(nullptr)), diag_submits,
+                         "block_us=%lld lock_was=%u cleared=%d\n",
+                         diag_count, static_cast<long>(std::time(nullptr)), pending_submits,
                          diag_commands, static_cast<unsigned long long>(frames_submitted),
                          static_cast<long long>(
                              TessDiag::end_block_us.load(std::memory_order_relaxed)),
-                         submission_lock);
+                         submission_lock, static_cast<int>(pending_submits == 0));
         }
+    }
+    if (pending_submits != 0) {
+        return;
     }
     submission_lock = 0;
     cv_lock.notify_all();
+}
+
+// Blocks further submissions until the GPU has processed the ones it has. Checked and set
+// under the mutex ResetSubmissionLock clears it under.
+static void LockSubmissions() {
+    std::scoped_lock lock{m_wait_idle};
+    if (!liverpool->IsGpuIdle()) {
+        submission_lock = true;
+    }
 }
 
 static void WaitGpuIdle() {
@@ -1490,9 +1504,7 @@ s32 PS4_SYSV_ABI sceGnmRequestFlipAndSubmitDoneForWorkload(u64 workload, u32* gp
     }
     liverpool->SubmitGfx(dcb_span, {});
 
-    if (!liverpool->IsGpuIdle()) {
-        submission_lock = true;
-    }
+    LockSubmissions();
     liverpool->SubmitDone();
     send_init_packet = true;
     TessDiag::guest_frames.fetch_add(1, std::memory_order_relaxed);
@@ -2494,9 +2506,7 @@ s32 PS4_SYSV_ABI sceGnmSubmitDone() {
     LOG_DEBUG(Lib_GnmDriver, "called");
     std::scoped_lock lk{m_submit_lock};
     WaitGpuIdle();
-    if (!liverpool->IsGpuIdle()) {
-        submission_lock = true;
-    }
+    LockSubmissions();
     liverpool->SubmitDone();
     send_init_packet = true;
     ++frames_submitted;
