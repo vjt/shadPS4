@@ -1453,6 +1453,14 @@ void Rasterizer::TessDiagKeyZero(const u32* user_data, s32 ptr_index, u32 dword_
                  int(!sharp_inline && in_span(sharp)), ull(ud_reg), ptr_index, dword_offset,
                  liverpool->NumPendingCommands());
 
+    // How far the guest is ahead of the task being run, and the GpuIdle signals raised with
+    // work pending so far.
+    std::fprintf(stderr,
+                 "TESSDIAG2 ev=%u lag=%lld task_frame=%llu guest_frames=%llu idle_busy=%u\n", ev,
+                 static_cast<long long>(TessDiag::Lag()), ull(TessDiag::cur_task_frame),
+                 ull(TessDiag::guest_frames.load(std::memory_order_relaxed)),
+                 TessDiag::num_idle_busy.load(std::memory_order_relaxed));
+
     // c. The packets that last wrote the program registers and the registers leading to the V#.
     const auto print_reg = [&](const char* what, u32 index, s64 reg) {
         if (reg < 0 || reg >= s64(TessDiag::NumShRegs)) {

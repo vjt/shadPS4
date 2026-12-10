@@ -914,10 +914,11 @@ void ShKeyDiag(const Program& program, const Shader::Info& info,
         line.Add("%s%s[%u]", i != 0 ? "," : "", KeyMemberNames[static_cast<u32>(best[i].member)],
                  best[i].index);
     }
-    line.Add(" seq=%u clear_seq=%u depth=%u cursor=%#llx hdr=%#x span=%#llx-%#llx",
+    line.Add(" seq=%u clear_seq=%u depth=%u cursor=%#llx hdr=%#x span=%#llx-%#llx lag=%lld",
              TessDiag::submit_seq.load(std::memory_order_relaxed), TessDiag::clear_state_seq,
              TessDiag::depth, ull(TessDiag::cursor), TessDiag::cur_header,
-             ull(TessDiag::span_start), ull(TessDiag::span_end));
+             ull(TessDiag::span_start), ull(TessDiag::span_end),
+             static_cast<long long>(TessDiag::Lag()));
 
     // Old and new value of the first member that differs.
     if (listed != 0) {

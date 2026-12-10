@@ -751,13 +751,14 @@ void TessellationPreprocess(IR::Program& program, RuntimeInfo& runtime_info) {
         const u64 diag_base = buf.base_address;
         std::fprintf(stderr,
                      "TESSDIAG2 compile-ctx pgm=%#llx base=%#llx seq=%u span=%#llx-%#llx "
-                     "cursor=%#llx base_off=%lld base_in_span=%d\n",
+                     "cursor=%#llx base_off=%lld base_in_span=%d lag=%lld\n",
                      (unsigned long long)info.pgm_hash, (unsigned long long)diag_base,
                      TessDiag::submit_seq.load(std::memory_order_relaxed),
                      (unsigned long long)TessDiag::span_start,
                      (unsigned long long)TessDiag::span_end, (unsigned long long)TessDiag::cursor,
                      static_cast<long long>(diag_base - TessDiag::cursor),
-                     int(diag_base >= TessDiag::span_start && diag_base < TessDiag::span_end));
+                     int(diag_base >= TessDiag::span_start && diag_base < TessDiag::span_end),
+                     static_cast<long long>(TessDiag::Lag()));
         // The first compile of a program reaches this before any StageSpecialization.
         const char* const diag_trigger =
             TessDiag::StrideTrigger(tess_constants.ls_stride, tess_constants.hs_cp_stride);

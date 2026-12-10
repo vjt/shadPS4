@@ -375,11 +375,12 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
     FIBER_EXIT;
 }
 
-Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
+Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, u64 diag_frame) {
     FIBER_ENTER(dcb_task_name);
 
     if (TessDiag::depth++ == 0) {
         TessDiag::submit_seq.fetch_add(1, std::memory_order_relaxed);
+        TessDiag::NoteTaskStart(diag_frame);
     }
 
     auto base_addr = reinterpret_cast<uintptr_t>(dcb.data());
@@ -1495,7 +1496,7 @@ void Liverpool::SubmitGfx(std::span<const u32> dcb, std::span<const u32> ccb) {
         std::tie(dcb, ccb) = CopyCmdBuffers(dcb, ccb);
     }
 
-    auto task = ProcessGraphics(dcb);
+    auto task = ProcessGraphics(dcb, TessDiag::guest_frames.load(std::memory_order_relaxed));
     {
         std::scoped_lock lock{submit_mutex, queue.m_access};
         if (!ccb.empty()) {

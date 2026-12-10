@@ -59,6 +59,53 @@ inline std::atomic<u32> submit_seq{0};
 inline std::atomic<s64> end_block_us{0};
 /// GpuIdle signals raised with submits or commands already queued again: the IDLEDIAG lines.
 inline std::atomic<u32> num_idle_busy{0};
+
+/// Frames the guest has finished submitting: the sceGnmSubmitDone and
+/// sceGnmRequestFlipAndSubmitDone calls so far.
+inline std::atomic<u64> guest_frames{0};
+/// guest_frames when the top level graphics task the GPU thread is running was submitted.
+inline u64 cur_task_frame{};
+
+/// Frames the guest has finished submitting since it submitted the graphics task being run. The
+/// submission lock keeps it at 0 or 1; at 2 the guest may be rewriting the frame arena this task
+/// reads (the game alternates two).
+inline s64 Lag() noexcept {
+    return static_cast<s64>(guest_frames.load(std::memory_order_relaxed) - cur_task_frame);
+}
+
+// The lag of the tasks started since the last LAGDIAG line. GPU thread only.
+inline std::array<u32, 4> lag_hist{};
+inline u64 lag_max{};
+inline u32 lag_tasks{};
+inline std::chrono::steady_clock::time_point lag_printed{};
+
+/// Called when the GPU thread starts a top level graphics task, submitted at guest frame
+/// task_frame. Every 10 s prints LAGDIAG: how many tasks started at lag 0, 1, 2 and 3 or more,
+/// the largest lag, and the running count of IDLEDIAG events.
+inline void NoteTaskStart(u64 task_frame) {
+    cur_task_frame = task_frame;
+    const u64 lag = guest_frames.load(std::memory_order_relaxed) - task_frame;
+    ++lag_hist[lag < 3 ? lag : 3];
+    if (lag > lag_max) {
+        lag_max = lag;
+    }
+    ++lag_tasks;
+    const auto now = std::chrono::steady_clock::now();
+    if (now - lag_printed < std::chrono::seconds(10)) {
+        return;
+    }
+    lag_printed = now;
+    std::fprintf(stderr,
+                 "LAGDIAG t=%ld tasks=%u lag0=%u lag1=%u lag2=%u lag3p=%u max=%llu "
+                 "guest_frames=%llu idle_busy=%u\n",
+                 static_cast<long>(std::time(nullptr)), lag_tasks, lag_hist[0], lag_hist[1],
+                 lag_hist[2], lag_hist[3], static_cast<unsigned long long>(lag_max),
+                 static_cast<unsigned long long>(guest_frames.load(std::memory_order_relaxed)),
+                 num_idle_busy.load(std::memory_order_relaxed));
+    lag_hist.fill(0);
+    lag_max = 0;
+    lag_tasks = 0;
+}
 /// submit_seq of the last IT_CLEAR_STATE: registers written before it are gone.
 inline u32 clear_state_seq{};
 

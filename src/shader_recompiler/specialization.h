@@ -192,10 +192,11 @@ struct StageSpecialization {
                 const u32* u = reinterpret_cast<const u32*>(&tess_constants);
                 std::fprintf(stderr,
                              "TESSDIAG t=%ld key-%s pgm=%#llx stage=%u used=%x,%x,%x,%x,%x,%x,%x,"
-                             "%x,%x\n",
+                             "%x,%x lag=%lld\n",
                              long(std::time(nullptr)), tessdiag_trigger,
                              (unsigned long long)info->pgm_hash, u32(info->sw_stage), u[0], u[1],
-                             u[2], u[3], u[4], u[5], u[6], u[7], u[8]);
+                             u[2], u[3], u[4], u[5], u[6], u[7], u[8],
+                             static_cast<long long>(TessDiag::Lag()));
             }
             if (tessdiag_trigger != nullptr && TessDiag::on_key_zero) {
                 TessDiag::key_trigger = tessdiag_trigger;

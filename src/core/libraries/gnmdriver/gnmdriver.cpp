@@ -1495,6 +1495,7 @@ s32 PS4_SYSV_ABI sceGnmRequestFlipAndSubmitDoneForWorkload(u64 workload, u32* gp
     }
     liverpool->SubmitDone();
     send_init_packet = true;
+    TessDiag::guest_frames.fetch_add(1, std::memory_order_relaxed);
 
     return ORBIS_OK;
 }
@@ -2499,6 +2500,7 @@ s32 PS4_SYSV_ABI sceGnmSubmitDone() {
     liverpool->SubmitDone();
     send_init_packet = true;
     ++frames_submitted;
+    TessDiag::guest_frames.fetch_add(1, std::memory_order_relaxed);
     DebugState.IncGnmFrameNum();
     return ORBIS_OK;
 }
