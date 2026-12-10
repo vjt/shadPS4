@@ -120,8 +120,12 @@ struct FrameStats {
     u32 low_after_high{};
     u32 draws{};
     u32 zpass{};           ///< ZpassDone PixelPipeStatDump events
-    u32 zpass_rewritten{}; ///< Dumps whose slot no longer held what the dump before wrote there
-    u32 zpass_kept{};      ///< Dumps whose slot still held it
+    u32 zpass_begin{};     ///< Those at a 16 byte boundary: the begin counters of a query
+    u32 zpass_end{};       ///< Those 8 bytes past one: the end counters
+    u32 zpass_first{};     ///< Dumps to an address not seen before
+    u32 zpass_kept{};      ///< Dumps whose address still held what the last dump there wrote
+    u32 zpass_zeroed{};    ///< Dumps whose address held 0: the guest CPU cleared it
+    u32 zpass_other{};     ///< Dumps whose address held something else
     u32 zpass_readers{};   ///< SET_PREDICATION and COND_EXEC packets pointing at a dump slot
     u64 zpass_addr{};
     u32 counter_pairs{};
@@ -150,8 +154,10 @@ struct FrameSum {
     u64 draws_total{};
     u32 zpass_max{};
     u64 zpass_total{};
-    u64 zpass_rewritten{};
+    u64 zpass_first{};
     u64 zpass_kept{};
+    u64 zpass_zeroed{};
+    u64 zpass_other{};
     u64 zpass_readers{};
     u64 checked{};
     u64 ovw{};
@@ -198,36 +204,62 @@ inline TaskStat* cur_task{&task_spare};
 inline u32 task_lines_notable{};
 inline u32 task_lines_sample{};
 
-/// Where the last occlusion counter dumps went and what was written there, by address.
+/// What the last occlusion counter dump wrote at each address, keyed by the whole address: the
+/// begin dump of a query at addr and its end dump at addr + 8 are two entries. Open addressing,
+/// emptied when three quarters full.
 struct ZpassSlot {
     u64 addr;
     u64 value;
 };
-inline std::array<ZpassSlot, 64> zpass_slots{};
+inline std::array<ZpassSlot, 4096> zpass_slots{};
+inline u32 zpass_used{};
 
-/// A ZpassDone PixelPipeStatDump: before is what the slot held, written what goes into it. A
-/// slot that no longer holds what the dump before wrote was touched by the guest CPU.
+/// The entry of addr, or the free one it would take.
+inline ZpassSlot& FindZpass(u64 addr) noexcept {
+    u32 i = static_cast<u32>(((addr >> 3) * 0x9E3779B97F4A7C15ULL) >> 52);
+    while (zpass_slots[i].addr != addr && zpass_slots[i].addr != 0) {
+        i = (i + 1) % static_cast<u32>(zpass_slots.size());
+    }
+    return zpass_slots[i];
+}
+
+/// A ZpassDone PixelPipeStatDump: before is what the first counter at addr held, written what
+/// goes into it. What the address holds when the next dump comes tells whether the guest CPU
+/// touched the results in between.
 inline void NoteZpass(u64 addr, u64 before, u32 pairs, u64 written) noexcept {
     FrameStats& s = frame_stats;
     ++s.zpass;
     s.zpass_addr = addr;
     s.counter_pairs = pairs;
-    ZpassSlot& slot = zpass_slots[(addr >> 4) & 63];
-    if (slot.addr == addr) {
-        if (before == slot.value) {
-            ++s.zpass_kept;
-        } else {
-            ++s.zpass_rewritten;
-        }
+    if ((addr & 8) != 0) {
+        ++s.zpass_end;
+    } else {
+        ++s.zpass_begin;
     }
-    slot.addr = addr;
+    if (zpass_used >= zpass_slots.size() / 4 * 3) {
+        zpass_slots.fill(ZpassSlot{});
+        zpass_used = 0;
+    }
+    ZpassSlot& slot = FindZpass(addr);
+    if (slot.addr != addr) {
+        slot.addr = addr;
+        ++zpass_used;
+        ++s.zpass_first;
+    } else if (before == slot.value) {
+        ++s.zpass_kept;
+    } else if (before == 0) {
+        ++s.zpass_zeroed;
+    } else {
+        ++s.zpass_other;
+    }
     slot.value = written;
 }
 
-/// A packet that makes the GPU read addr (SET_PREDICATION, COND_EXEC): is it a dump slot?
+/// A packet that makes the GPU read addr (SET_PREDICATION, COND_EXEC): were the begin or the end
+/// counters of a query dumped there?
 inline void NoteZpassReader(u64 addr) noexcept {
-    const ZpassSlot& slot = zpass_slots[(addr >> 4) & 63];
-    if (slot.addr != 0 && addr >= slot.addr && addr < slot.addr + 16) {
+    const u64 begin = addr & ~0xFULL;
+    if (FindZpass(begin).addr == begin || FindZpass(begin + 8).addr == begin + 8) {
         ++frame_stats.zpass_readers;
     }
 }
@@ -324,8 +356,10 @@ inline void EndFrameIfNew(u64 task_frame) {
         sum.zpass_max = s.zpass;
     }
     sum.zpass_total += s.zpass;
-    sum.zpass_rewritten += s.zpass_rewritten;
+    sum.zpass_first += s.zpass_first;
     sum.zpass_kept += s.zpass_kept;
+    sum.zpass_zeroed += s.zpass_zeroed;
+    sum.zpass_other += s.zpass_other;
     sum.zpass_readers += s.zpass_readers;
     sum.checked += s.checked;
     sum.ovw += s.ovw;
@@ -338,13 +372,15 @@ inline void EndFrameIfNew(u64 task_frame) {
         ++arena_lines;
         std::fprintf(stderr,
                      "ARENADIAG frame=%llu max_a_kb=%llu max_b_kb=%llu tables=%u wrap_in_task=%u "
-                     "wrap_addr=%#llx low_after_high=%u draws=%u zpass=%u zpass_rewritten=%u "
-                     "zpass_kept=%u zpass_readers=%u zpass_addr=%#llx counter_pairs=%u "
+                     "wrap_addr=%#llx low_after_high=%u draws=%u zpass=%u zpass_begin=%u "
+                     "zpass_end=%u zpass_first=%u zpass_kept=%u zpass_zeroed=%u zpass_other=%u "
+                     "zpass_readers=%u zpass_addr=%#llx counter_pairs=%u "
                      "checked=%u ovw=%u desync=%u tess=%u tess_min_kb=%llu tess_max_kb=%llu "
                      "tess_out=%u tess_low_late=%u tess_chg=%u\n",
                      ull(cur_task_frame), ull(s.max_off[0] >> 10), ull(s.max_off[1] >> 10),
                      s.tables, s.wrap_in_task, ull(s.wrap_addr), s.low_after_high, s.draws,
-                     s.zpass, s.zpass_rewritten, s.zpass_kept, s.zpass_readers, ull(s.zpass_addr),
+                     s.zpass, s.zpass_begin, s.zpass_end, s.zpass_first, s.zpass_kept,
+                     s.zpass_zeroed, s.zpass_other, s.zpass_readers, ull(s.zpass_addr),
                      s.counter_pairs, s.checked, s.ovw, s.desync, s.tess,
                      ull(s.tess_min == ~0ULL ? 0 : s.tess_min >> 10), ull(s.tess_max >> 10),
                      s.tess_out, s.tess_low_late, s.tess_chg);
@@ -363,12 +399,14 @@ inline void EndFrameIfNew(u64 task_frame) {
         std::fprintf(stderr,
                      "ARENADIAG sum t=%ld frames=%u notable=%u wrap_frames=%u max_off_kb=%llu "
                      "draws_min=%u draws_avg=%llu draws_max=%u zpass_frame_max=%u zpass=%llu "
-                     "zpass_rewritten=%llu zpass_kept=%llu zpass_readers=%llu checked=%llu "
+                     "zpass_first=%llu zpass_kept=%llu zpass_zeroed=%llu zpass_other=%llu "
+                     "zpass_readers=%llu checked=%llu "
                      "ovw=%llu desync=%llu tess=%llu tess_low_late=%llu tess_chg=%llu\n",
                      static_cast<long>(std::time(nullptr)), sum.frames, sum.notable,
                      sum.wrap_frames, ull(sum.max_off >> 10), sum.draws_min,
                      ull(sum.draws_total / sum.frames), sum.draws_max, sum.zpass_max,
-                     ull(sum.zpass_total), ull(sum.zpass_rewritten), ull(sum.zpass_kept),
+                     ull(sum.zpass_total), ull(sum.zpass_first), ull(sum.zpass_kept),
+                     ull(sum.zpass_zeroed), ull(sum.zpass_other),
                      ull(sum.zpass_readers), ull(sum.checked), ull(sum.ovw), ull(sum.desync),
                      ull(sum.tess), ull(sum.tess_low_late), ull(sum.tess_chg));
         sum = FrameSum{};
