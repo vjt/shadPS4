@@ -213,6 +213,13 @@ struct Info : InfoPersistent {
         memcpy(&tess_constants,
                reinterpret_cast<TessellationDataConstantBuffer*>(tess_constants_addr),
                sizeof(tess_constants));
+        if (TessGarbage::inject) {
+            static_assert(sizeof(tess_constants) == sizeof(TessGarbage::Mt44));
+            tess_constants = {};
+            if (!TessGarbage::zero) {
+                memcpy(&tess_constants, TessGarbage::Mt44.data(), sizeof(tess_constants));
+            }
+        }
     }
 
     void Serialize(Serialization::Archive& ar) const;
