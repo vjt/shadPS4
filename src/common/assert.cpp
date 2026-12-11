@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2021 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <fmt/format.h>
 #include "common/arch.h"
 #include "common/assert.h"
 #include "core/signals.h"
@@ -13,6 +14,15 @@
 #else
 #error "Missing Crash() implementation for target CPU architecture."
 #endif
+
+void assert_fail_log(const char* file, int line, const char* func, fmt::string_view format,
+                     fmt::format_args args) {
+    using namespace Common::Log;
+    if (!ShouldLog(Class::Debug, Level::Critical)) {
+        fmt::print(stderr, "{}:{} {}: {}\n", file, line, func, fmt::vformat(format, args));
+    }
+    VLog(Class::Debug, Level::Critical, file, line, func, format, args);
+}
 
 void assert_fail_impl() {
     Core::Signals::Instance()->RemoveHandlers();
