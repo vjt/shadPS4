@@ -548,13 +548,19 @@ void Runtime::RefreshSubrect(VideoCore::Image& image, const VideoCore::ImageInfo
                           vk::AccessFlagBits2::eTransferWrite, vk::PipelineStageFlagBits2::eCopy);
         FlushBarriers();
 
-        const vk::ImageCopy copy{
-            .srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
-            .dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
-            .extent = crop.image.image_ci.extent,
-        };
+        const auto& crop_ci = crop.image.image_ci;
+        SmallVector<vk::ImageCopy, 8> copies;
+        for (u32 mip = 0; mip < crop_ci.mipLevels; ++mip) {
+            copies.push_back({
+                .srcSubresource = {vk::ImageAspectFlagBits::eColor, mip, 0, 1},
+                .dstSubresource = {vk::ImageAspectFlagBits::eColor, mip, 0, 1},
+                .extent = {std::max(crop_ci.extent.width >> mip, 1u),
+                           std::max(crop_ci.extent.height >> mip, 1u), 1},
+            });
+        }
         scheduler.CommandBuffer().copyImage(image.GetImage(), vk::ImageLayout::eTransferSrcOptimal,
-                                            crop.image, vk::ImageLayout::eTransferDstOptimal, copy);
+                                            crop.image, vk::ImageLayout::eTransferDstOptimal,
+                                            copies);
 
         crop.subrect_valid = true;
     }
